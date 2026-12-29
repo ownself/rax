@@ -1,0 +1,20 @@
+{
+  "name": "rax",
+  "version": "0.1.0",
+  "description": "Remote Agent eXec — minimal E2EE remote coding agent tunnel (remote brain, local hands)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "rax": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "rax": "bun run src/cli/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "build": "bun build --compile src/cli/index.ts --outfile dist/rax"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

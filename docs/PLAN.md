@@ -1,0 +1,61 @@
+# rax Development Plan
+
+## 1. Core Architecture Principles
+
+**rax (Remote Agent eXec)** separates a coding agent's **brain** (model subscriptions/API keys + official CLI process on a remote host) from its **hands** (source code + file/search/shell executor on the local machine) over an end-to-end encrypted user-space tunnel.
+
+1. **Single CLI, Explicit Roles, Zero Local Daemon**:
+   - `rax host [--with-relay]`: Long-running remote service hosting agents and per-session `RunTunnel` loopback proxies.
+   - `rax run <claude|pi|codex> [--host <alias>]`: Foreground on-demand local process combining PTY terminal I/O and workspace-scoped `LocalExecutor`. Zero background ports when idle; multi-project isolated.
+   - `rax pair` / `rax host pair` / `rax host revoke <peer>`: Passwordless Ed25519 + X25519 static public-key pairing via short-lived one-time tokens (`rax://pair/...`).
+   - `rax relay`: Stateless E2EE ciphertext relay mode integrated in the same CLI (Phase 3).
+2. **Official Tool Hooks + Native TUI (Zero Hack)**:
+   - Native terminal experience via PTY streaming (full Claude Code / Pi / Codex TUI, diffs, shortcuts, `/compact`).
+   - Claude Code: Streamable HTTP MCP (`/mcp/rax_exec`) + `--disallowedTools` + OS/workspace prompt addendum.
+   - Pi: Lightweight `pi-rax-bridge` extension routing `read/write/edit/ls/grep/find/bash` to `/exec/*`.
+   - Codex: Zero-install `/mcp/rax_exec` or native `codex exec-server` over `/ws/exec-server`.
+3. **Transport & Security**:
+   - Reuses Apache-2.0 `@cindy/agent-net-core` (Rust WASM core + Node/Bun UDP driver): Noise_IK_25519 + AES-256-GCM + SHA-256, WireGuard-style MAC1 stealth drop, Cookie Reply DoS protection, multi-stream priority multiplexing, BBR congestion control, and FEC.
+   - Pure user-space application tunnel (no TUN / L3 VPN, zero lateral movement, no topology exposure).
+   - Per-session `127.0.0.1:0` `RunTunnel` with 32-byte ephemeral Bearer token.
+   - Local `ExecutorGate` blocking workspace escapes (`realpath`), sensitive directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `/var/run/tailscale`), and credential dumps.
+
+## 2. Stream Allocation over Agent-Net
+
+| Stream | Priority | Direction | Purpose |
+| :--- | :--- | :--- | :--- |
+| Default stream (0) | `interactive (1)` | Bidirectional | Control plane: `hello`, `pair`, `ping/pong`, `session.open/close`, PTY `resize`, keepalive |
+| PTY streams | `interactive (0)` | 1 uni stream each way | Stdin (local -> remote) and ANSI stdout (remote -> local) |
+| Reverse HTTP streams | `normal (3)` | Per request (remote -> local) | `/mcp/rax_exec` and `/exec/*`; stream close/abandon triggers `AbortSignal` |
+| Reverse WS streams | `normal (3)` | Per WS conn (remote -> local) | Phase 2 Codex `/ws/exec-server` JSON-RPC bridge |
+
+## 3. Phased Roadmap
+
+### Phase 0: Foundation, Identity, Pairing & E2EE Transport
+- [x] Clone & initialize `git@github.com:ownself/rax.git` with Bun + TypeScript
+- [x] Vendor `@cindy/agent-net-core` (`core.wasm` + `node.mts`) and verify under Bun
+- [x] Implement `~/.rax/` config store (`identity.json`, `hosts.json`, `authorized_peers.json`)
+- [x] Implement framing & control RPC over `agent-net-core`
+- [x] Implement `rax id`, `rax host`, `rax host pair`, `rax pair`, `rax host revoke`, `rax ping`
+- [x] End-to-end automated tests: pairing, authorized reconnect, unauthorized MAC1/admit rejection, revocation, encrypted ping
+
+### Phase 1: MVP — Claude Code & Pi Remote Execution
+- [ ] Local executor (`Read`, `Write`, `Edit`, `Ls/Stat`, `Grep/Glob` via `rg`, streaming `Bash` with process-tree kill on abort)
+- [ ] `ExecutorGate` (workspace boundary, symlink/traversal guard, sensitive path & credential command deny list)
+- [ ] Local adapters: `/mcp/rax_exec` (JSON-RPC 2.0 Streamable HTTP MCP) + `/exec/*` (Pi REST/NDJSON)
+- [ ] Remote `RunTunnel` (`127.0.0.1:0`, 32-byte Bearer token, MCP `notifications/cancelled` propagation)
+- [ ] Remote PTY session manager + `SIGWINCH` resize forwarding
+- [ ] Agent launchers: `claude` (`--mcp-config`, `--disallowedTools`, prompt addendum) and `pi` (`extensions/pi-rax-bridge`)
+- [ ] Cross-OS path normalization (Windows/macOS local <-> Linux remote) and output truncation
+
+### Phase 2: Production Hardening, Codex & Containerization
+- [ ] Keepalive for long-running MCP tool calls, graceful disconnect & reconnect UX
+- [ ] `rax hosts` / `rax status` (latency, online status, remote available agents)
+- [ ] Codex support (both `/mcp/rax_exec` and native `codex exec-server` over `/ws/exec-server`)
+- [ ] Rootless Docker / `systemd` deployment templates for isolated remote `rax host`
+- [ ] Single-file binary builds (`bun build --compile`) for Linux / macOS / Windows
+
+### Phase 3: Multi-Node NAT-to-NAT Relay & Mini-CA
+- [ ] `rax relay` and `rax host --with-relay` stateless E2EE ciphertext router
+- [ ] `Endpoint.createLink` + `Connection.probe` candidate exchange for P2P hole-punching with relay fallback
+- [ ] Optional Root Key + `DeviceCertificate` mini-CA for 5+ device meshes
