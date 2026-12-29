@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "vendor/agent-net-core/wasm/**/*.mts"]
+  "include": ["src/**/*.ts", "extensions/**/*.ts", "tests/**/*.ts", "vendor/agent-net-core/wasm/**/*.mts"]
 }

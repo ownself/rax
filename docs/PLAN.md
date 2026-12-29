@@ -43,11 +43,11 @@
 - [x] Local executor (`Read`, `Write`, `Edit`, `ReadDir`, `Grep`/`Glob` via `rg`, `Bash` with process-tree kill on abort)
 - [x] `ExecutorGate` (workspace boundary, symlink/traversal guard, sensitive path & credential command deny list)
 - [x] Local adapter: `/mcp/rax_exec` (JSON-RPC 2.0 Streamable HTTP MCP)
-- [ ] Local adapter: `/exec/*` (Pi REST/NDJSON)
+- [x] Local adapter: `/exec/*` (Pi REST/JSON)
 - [x] Remote `RunTunnel` (`127.0.0.1:0`, 32-byte Bearer token, MCP `notifications/cancelled` propagation)
 - [x] Remote PTY session manager (`Bun.Terminal`) + `SIGWINCH` resize forwarding
 - [x] Agent launcher: `claude` (`--mcp-config`, `--strict-mcp-config`, `--disallowedTools`, prompt addendum)
-- [ ] Agent launcher: `pi` (`extensions/pi-rax-bridge`)
+- [x] Agent launcher: `pi` (`extensions/pi-rax-bridge`)
 - [x] Cross-OS path normalization (Windows/macOS local <-> Linux remote) and output truncation
 
 ### Phase 2: Production Hardening, Codex & Containerization

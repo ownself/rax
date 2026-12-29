@@ -11,6 +11,7 @@ import {
 } from '../protocol/streams.ts';
 import type { RaxConnection } from '../transport/agentNet.ts';
 import { prepareClaudeLaunch, type AgentLaunchSpec } from './launchers/claude.ts';
+import { preparePiLaunch } from './launchers/pi.ts';
 import { createRunTunnel, type RunTunnel, type TunnelHttpRequest, type TunnelHttpResponse } from './tunnel.ts';
 
 interface PendingHttpCall {
@@ -54,9 +55,16 @@ export class RemoteAgentSession {
         workspace: this.params.workspace,
         userArgs: this.params.agentArgs,
       });
+    } else if (this.params.agent === 'pi') {
+      this.launchSpec = preparePiLaunch({
+        sessionId: this.sessionId,
+        tunnel: this.tunnel,
+        workspace: this.params.workspace,
+        userArgs: this.params.agentArgs,
+      });
     } else {
       await this.close();
-      throw new Error(`agent "${this.params.agent}" launcher is not implemented yet (Claude Code is supported in Phase 1a)`);
+      throw new Error(`agent "${this.params.agent}" launcher is not implemented yet (Claude Code and Pi are supported in Phase 1)`);
     }
 
     const ptyOut = this.conn.openStream(0);

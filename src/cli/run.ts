@@ -5,6 +5,7 @@ import type { RecvStream, SendStream } from '../../vendor/agent-net-core/wasm/no
 import { decodeB64Url, type PairedHost, type RaxStore } from '../config/store.ts';
 import { LocalExecutor } from '../exec/executor.ts';
 import { handleExecMcpRequest } from '../exec/mcpServer.ts';
+import { handlePiExecRequest } from '../exec/piRouter.ts';
 import {
   StreamKind,
   type AgentKind,
@@ -90,6 +91,8 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
       let res: { status: number; headers: Array<[string, string]>; body?: Buffer };
       if (pathname === '/mcp/rax_exec') {
         res = await handleExecMcpRequest(executor, meta.method, body.byteLength > 0 ? body : undefined, ac.signal);
+      } else if (pathname.startsWith('/exec/')) {
+        res = await handlePiExecRequest(executor, meta.method, meta.path, body.byteLength > 0 ? body : undefined, ac.signal);
       } else {
         res = {
           status: 404,
