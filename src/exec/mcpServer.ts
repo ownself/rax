@@ -1,7 +1,7 @@
 import type { LocalExecutor } from './executor.ts';
 
 export const RAX_EXEC_MCP_SERVER = 'rax_exec';
-export const MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+export const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BATCH = 32;
 
 export interface McpHttpResponse {

@@ -18,6 +18,7 @@ import { attachIncomingStream } from '../protocol/streams.ts';
 import { RelayClient } from '../relay/client.ts';
 import { RaxRelayServer } from '../relay/server.ts';
 import { collectLocalUdpCandidates, createServerEndpoint, RaxConnection } from '../transport/agentNet.ts';
+import { resolveAgyBinary } from './launchers/agy.ts';
 import { encodePairingUri, formatHostPort } from './pairing.ts';
 import { RemoteAgentSession } from './session.ts';
 
@@ -42,6 +43,9 @@ export function detectAvailableAgents(): string[] {
     if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
       if (Bun.which(bin)) found.push(bin);
     }
+  }
+  if (resolveAgyBinary()) {
+    found.push('agy');
   }
   return found;
 }

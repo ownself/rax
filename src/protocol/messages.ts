@@ -19,7 +19,7 @@ export const StreamKind = {
   ReverseWs: 0x05,
 } as const;
 
-export type AgentKind = 'claude' | 'pi' | 'codex';
+export type AgentKind = 'claude' | 'pi' | 'codex' | 'agy';
 export type CodexMode = 'auto' | 'mcp' | 'exec-server';
 
 export interface WorkspaceMeta {

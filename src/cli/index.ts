@@ -90,7 +90,7 @@ Usage:
   rax status [--timeout 3000]                     Probe paired hosts (online/RTT/path/remote agents)
   rax ping <alias> [--count 4]                    Test E2EE connectivity and RTT
   rax ca <init|issue|trust|install|revoke|info>   Manage optional Mini-CA mesh certificates
-  rax run <claude|pi|codex> [options] [-- args]   Start a remote agent session on local workspace
+  rax run <claude|pi|codex|agy> [options] [-- args]   Start a remote agent session on local workspace
     --host <alias>                                Remote host alias (auto-selected if only 1 host)
     --cwd <dir>                                   Local workspace directory (default: current dir)
     --allow-outside                               Allow reads/writes outside workspace (credentials still blocked)
@@ -532,9 +532,9 @@ async function cmdRun(
   flags: Record<string, string | boolean>,
   passthrough: string[],
 ): Promise<void> {
-  const agentRaw = rest[0];
-  if (agentRaw !== 'claude' && agentRaw !== 'pi' && agentRaw !== 'codex') {
-    throw new Error('usage: rax run <claude|pi|codex> [--host <alias>] [-- <agent-args...>]');
+  const agentRaw = rest[0] === 'antigravity' ? 'agy' : rest[0];
+  if (agentRaw !== 'claude' && agentRaw !== 'pi' && agentRaw !== 'codex' && agentRaw !== 'agy') {
+    throw new Error('usage: rax run <claude|pi|codex|agy> [--host <alias>] [-- <agent-args...>]');
   }
   const agent: AgentKind = agentRaw;
 

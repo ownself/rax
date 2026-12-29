@@ -11,6 +11,7 @@ import {
   type ReverseHttpResMeta,
 } from '../protocol/streams.ts';
 import type { RaxConnection } from '../transport/agentNet.ts';
+import { prepareAgyLaunch } from './launchers/agy.ts';
 import { prepareClaudeLaunch, type AgentLaunchSpec } from './launchers/claude.ts';
 import { prepareCodexLaunch } from './launchers/codex.ts';
 import { preparePiLaunch } from './launchers/pi.ts';
@@ -105,6 +106,13 @@ export class RemoteAgentSession {
         userArgs: this.params.agentArgs,
         codexMode: this.params.codexMode,
         localHasCodex: this.params.localHasCodex,
+      });
+    } else if (this.params.agent === 'agy') {
+      this.launchSpec = prepareAgyLaunch({
+        sessionId: this.sessionId,
+        tunnel: this.tunnel,
+        workspace: this.params.workspace,
+        userArgs: this.params.agentArgs,
       });
     } else {
       await this.close();
