@@ -29,6 +29,7 @@ import {
 } from '../protocol/messages.ts';
 import { RelayClient } from '../relay/client.ts';
 
+export const RAX_MAX_PACKET_SIZE = 1200; // QUIC-safe UDP payload size (avoids cross-border/PPPoE/VPN PMTUD blackholes)
 let cachedModule: WebAssembly.Module | null = null;
 
 export function loadRaxCoreModule(): WebAssembly.Module {
@@ -284,6 +285,7 @@ export async function connectToHost(options: ConnectHostOptions): Promise<Connec
   const endpoint = await Endpoint.create({
     identity: options.identity.x25519PrivateKey,
     prologue: RAX_PROTOCOL_PROLOGUE,
+    maxPacketSize: RAX_MAX_PACKET_SIZE,
     ...(useUdp ? { bind: { address: bindAddress, port: 0 } } : { udp: false }),
     module: loadRaxCoreModule(),
   });
@@ -395,6 +397,7 @@ export async function createServerEndpoint(
   const opts: EndpointOptions = {
     identity: identity.x25519PrivateKey,
     prologue: RAX_PROTOCOL_PROLOGUE,
+    maxPacketSize: RAX_MAX_PACKET_SIZE,
     ...(bind ? { bind } : { udp: false }),
     module: loadRaxCoreModule(),
     accept: { admit },
