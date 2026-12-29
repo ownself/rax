@@ -85,6 +85,8 @@ export type ControlMessage =
       tty: boolean;
       cols: number;
       rows: number;
+      term?: string;
+      colorterm?: string;
       codexMode?: CodexMode;
       localHasCodex?: boolean;
     }

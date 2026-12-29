@@ -29,6 +29,8 @@ export interface RemoteSessionOpenParams {
   tty: boolean;
   cols: number;
   rows: number;
+  term?: string;
+  colorterm?: string;
   codexMode?: CodexMode;
   localHasCodex?: boolean;
 }
@@ -125,9 +127,16 @@ export class RemoteAgentSession {
     if (this.params.tty) {
       const cols = Math.max(20, Math.min(this.params.cols || 120, 400));
       const rows = Math.max(5, Math.min(this.params.rows || 36, 200));
+      const ptyEnv: Record<string, string | undefined> = {
+        ...this.launchSpec.env,
+        TERM: this.params.term && this.params.term !== 'dumb' ? this.params.term : 'xterm-256color',
+        COLORTERM: this.params.colorterm || 'truecolor',
+        FORCE_COLOR: '3',
+      };
+      delete ptyEnv.NO_COLOR;
       this.proc = Bun.spawn(this.launchSpec.command, {
         cwd: this.launchSpec.cwd,
-        env: this.launchSpec.env,
+        env: ptyEnv,
         terminal: {
           cols,
           rows,

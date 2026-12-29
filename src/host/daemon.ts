@@ -365,6 +365,8 @@ export class RaxHostDaemon extends EventEmitter {
           tty: msg.tty,
           cols: msg.cols,
           rows: msg.rows,
+          term: msg.term,
+          colorterm: msg.colorterm,
           codexMode: msg.codexMode,
           localHasCodex: msg.localHasCodex,
         });

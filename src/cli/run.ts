@@ -252,6 +252,12 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
       tty,
       cols,
       rows,
+      ...(tty
+        ? {
+            term: process.env.TERM && process.env.TERM !== 'dumb' ? process.env.TERM : 'xterm-256color',
+            colorterm: process.env.COLORTERM || 'truecolor',
+          }
+        : {}),
       ...(options.codexMode ? { codexMode: options.codexMode } : {}),
       ...(options.agent === 'codex' ? { localHasCodex: Boolean(localCodexPath) } : {}),
     });
