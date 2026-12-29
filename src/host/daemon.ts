@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 
 import type { Address, Connection, Endpoint, EndpointStats, PeerAddress, RecvStream } from '../../vendor/agent-net-core/wasm/node.mts';
+import { loadMeshConfig, verifyDeviceCertificate } from '../config/ca.ts';
 import {
   deviceIdFromPublicKey,
   encodeB64Url,
@@ -14,7 +15,9 @@ import {
   type ControlMessage,
 } from '../protocol/messages.ts';
 import { attachIncomingStream } from '../protocol/streams.ts';
-import { createServerEndpoint, RaxConnection } from '../transport/agentNet.ts';
+import { RelayClient } from '../relay/client.ts';
+import { RaxRelayServer } from '../relay/server.ts';
+import { collectLocalUdpCandidates, createServerEndpoint, RaxConnection } from '../transport/agentNet.ts';
 import { encodePairingUri, formatHostPort } from './pairing.ts';
 import { RemoteAgentSession } from './session.ts';
 
@@ -23,6 +26,11 @@ export interface HostDaemonOptions {
   listenAddress?: string;
   listenPort?: number;
   publicAddress?: string;
+  relayUrl?: string;
+  withRelay?: boolean;
+  relayListenAddress?: string;
+  relayListenPort?: number;
+  udp?: boolean;
   name?: string;
   revokeCheckIntervalMs?: number;
 }
@@ -43,11 +51,15 @@ export class RaxHostDaemon extends EventEmitter {
   readonly store: RaxStore;
   readonly hostName: string;
   private endpoint: Endpoint | null = null;
+  private relayClient: RelayClient | null = null;
+  private embeddedRelay: RaxRelayServer | null = null;
   private readonly activeConnections = new Set<RaxConnection>();
   private readonly revokedConnections = new WeakSet<RaxConnection>();
   private readonly freshlyPairedKeys = new Set<string>();
+  private readonly caAuthorizedKeys = new Set<string>();
   private revokeTimer: ReturnType<typeof setInterval> | null = null;
   private publicAddress?: string;
+  private relayUrl?: string;
 
   constructor(private readonly options: HostDaemonOptions) {
     super();
@@ -55,11 +67,16 @@ export class RaxHostDaemon extends EventEmitter {
     this.identity = options.store.loadOrCreateIdentity(options.name);
     this.hostName = options.name ?? this.identity.name;
     this.publicAddress = options.publicAddress;
+    this.relayUrl = options.relayUrl;
   }
 
   address(): Address {
     if (!this.endpoint) throw new Error('host daemon is not started');
     return this.endpoint.address();
+  }
+
+  embeddedRelayUrl(): string | null {
+    return this.embeddedRelay ? this.embeddedRelay.url : null;
   }
 
   stats(): EndpointStats {
@@ -72,14 +89,15 @@ export class RaxHostDaemon extends EventEmitter {
   }
 
   async start(): Promise<Address> {
-    if (this.endpoint) return this.endpoint.address();
+    if (this.endpoint) return this.options.udp === false ? { address: 'relay', port: 0 } : this.endpoint.address();
 
+    const useUdp = this.options.udp !== false;
     const listenAddress = this.options.listenAddress ?? '0.0.0.0';
     const listenPort = this.options.listenPort ?? 19765;
 
     const endpoint = await createServerEndpoint(
       this.identity,
-      { address: listenAddress, port: listenPort },
+      useUdp ? { address: listenAddress, port: listenPort } : null,
       (peer) => this.admitPeer(peer),
     );
     this.endpoint = endpoint;
@@ -92,11 +110,31 @@ export class RaxHostDaemon extends EventEmitter {
       this.emit('error', err);
     });
 
-    const bound = endpoint.address();
+    if (this.options.withRelay) {
+      this.embeddedRelay = new RaxRelayServer({
+        listenAddress: this.options.relayListenAddress ?? listenAddress,
+        listenPort: this.options.relayListenPort ?? 19766,
+      });
+      await this.embeddedRelay.start();
+    }
+
+    if (this.relayUrl) {
+      this.relayClient = new RelayClient({
+        relayUrl: this.relayUrl,
+        identity: this.identity,
+        endpoint,
+        linkCost: 1,
+        autoReconnect: true,
+      });
+      await this.relayClient.connect();
+    }
+
+    const bound: Address = useUdp ? endpoint.address() : { address: 'relay', port: 0 };
     this.store.saveHostState({
       listenAddress: bound.address,
       listenPort: bound.port,
       ...(this.publicAddress ? { publicAddress: this.publicAddress } : {}),
+      ...(this.relayUrl ? { relayUrl: this.relayUrl } : {}),
       name: this.hostName,
       pid: process.pid,
       updatedAt: new Date().toISOString(),
@@ -111,14 +149,23 @@ export class RaxHostDaemon extends EventEmitter {
     return bound;
   }
 
-  createPairingUri(ttlSeconds = 300, publicAddrOverride?: string): { uri: string; expiresAt: number } {
-    const bound = this.address();
-    const targetAddr = publicAddrOverride ?? this.publicAddress ?? formatHostPort(bound.address === '0.0.0.0' ? '127.0.0.1' : bound.address, bound.port);
+  createPairingUri(
+    ttlSeconds = 300,
+    publicAddrOverride?: string,
+    relayUrlOverride?: string,
+  ): { uri: string; expiresAt: number } {
+    const relay = relayUrlOverride ?? this.relayUrl;
+    let targetAddr = publicAddrOverride ?? this.publicAddress;
+    if (!targetAddr && this.options.udp !== false) {
+      const bound = this.address();
+      targetAddr = formatHostPort(bound.address === '0.0.0.0' ? '127.0.0.1' : bound.address, bound.port);
+    }
     const { rawToken, record } = this.store.createPairingTicket(ttlSeconds);
     const uri = encodePairingUri({
       v: 1,
       pk: this.identity.x25519PublicKeyB64,
-      addr: targetAddr,
+      ...(targetAddr ? { addr: targetAddr } : {}),
+      ...(relay ? { relay } : {}),
       tok: rawToken,
       exp: record.expiresAt,
       name: this.hostName,
@@ -128,11 +175,16 @@ export class RaxHostDaemon extends EventEmitter {
 
   enforceAuthorizedPeers(): number {
     const authorized = new Set(this.store.listAuthorizedPeers().map((p) => p.publicKey));
+    const mesh = loadMeshConfig(this.store);
+    const revokedMesh = new Set(mesh.revokedDeviceIds);
     let kicked = 0;
     for (const conn of [...this.activeConnections]) {
-      if (!authorized.has(conn.remotePublicKeyB64)) {
+      const allowedByPeerList = authorized.has(conn.remotePublicKeyB64);
+      const allowedByCa = this.caAuthorizedKeys.has(conn.remotePublicKeyB64) && !revokedMesh.has(conn.remoteDeviceId);
+      if (!allowedByPeerList && !allowedByCa) {
         this.activeConnections.delete(conn);
         this.revokedConnections.add(conn);
+        this.caAuthorizedKeys.delete(conn.remotePublicKeyB64);
         try {
           conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
         } catch {
@@ -159,6 +211,16 @@ export class RaxHostDaemon extends EventEmitter {
       conn.close();
     }
     this.activeConnections.clear();
+    this.caAuthorizedKeys.clear();
+    if (this.relayClient) {
+      this.relayClient.close();
+      this.relayClient = null;
+    }
+    if (this.embeddedRelay) {
+      const r = this.embeddedRelay;
+      this.embeddedRelay = null;
+      await r.stop();
+    }
     if (this.endpoint) {
       const ep = this.endpoint;
       this.endpoint = null;
@@ -178,7 +240,20 @@ export class RaxHostDaemon extends EventEmitter {
       return true;
     }
 
-    // 2. First-time pairing via encrypted Noise_IK handshake payload
+    // 2. Mini-CA DeviceCertificate mesh authentication (zero per-pair setup for 5+ devices)
+    if (decoded?.k === 'cert') {
+      const mesh = loadMeshConfig(this.store);
+      const check = verifyDeviceCertificate(decoded.c, peer.publicKey, mesh, 'client');
+      if (check.ok) {
+        this.caAuthorizedKeys.add(pkB64);
+        this.emit('peer_ca_admitted', { deviceId, name: decoded.c.name, from: peer.from });
+        return true;
+      }
+      this.emit('auth_rejected', { deviceId, reason: check.reason ?? 'invalid_cert', from: peer.from });
+      return false;
+    }
+
+    // 3. First-time pairing via encrypted Noise_IK handshake payload
     if (decoded?.k === 'pair') {
       const ok = this.store.consumePairingTicket(decoded.t);
       if (!ok) {
@@ -199,6 +274,15 @@ export class RaxHostDaemon extends EventEmitter {
     }
 
     this.emit('auth_rejected', { deviceId, reason: 'unauthorized_peer', from: peer.from });
+    return false;
+  }
+
+  private isConnectionStillAuthorized(conn: RaxConnection): boolean {
+    if (this.store.isPeerAuthorized(conn.remotePublicKeyB64)) return true;
+    if (this.caAuthorizedKeys.has(conn.remotePublicKeyB64)) {
+      const mesh = loadMeshConfig(this.store);
+      return !mesh.revokedDeviceIds.includes(conn.remoteDeviceId);
+    }
     return false;
   }
 
@@ -228,11 +312,15 @@ export class RaxHostDaemon extends EventEmitter {
     conn.on('control', (msg: ControlMessage) => {
       if (this.revokedConnections.has(conn)) return;
       if (msg.type === 'hello') {
-        if (!this.store.isPeerAuthorized(conn.remotePublicKeyB64)) {
+        if (!this.isConnectionStillAuthorized(conn)) {
           conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
           conn.close();
           return;
         }
+        const hostCandidates =
+          this.endpoint && this.options.udp !== false
+            ? collectLocalUdpCandidates(this.endpoint, this.relayClient?.observedIp)
+            : [];
         conn.sendControl({
           type: 'hello_ack',
           version: RAX_PROTOCOL_VERSION,
@@ -242,7 +330,14 @@ export class RaxHostDaemon extends EventEmitter {
           arch: os.arch(),
           ...(wasPairedNow ? { paired: true } : {}),
           availableAgents: detectAvailableAgents(),
+          ...(hostCandidates.length > 0 ? { candidates: hostCandidates } : {}),
         });
+        // Probe client's UDP candidates for direct P2P upgrade when connected via relay
+        if (this.options.udp !== false && conn.transportKind() === 'relay' && msg.candidates?.length) {
+          for (const cand of msg.candidates) {
+            conn.probe(cand);
+          }
+        }
         this.emit('peer_connected', {
           deviceId: conn.remoteDeviceId,
           name: msg.name,
@@ -257,7 +352,7 @@ export class RaxHostDaemon extends EventEmitter {
           hostTime: Date.now(),
         });
       } else if (msg.type === 'session_open') {
-        if (!this.store.isPeerAuthorized(conn.remotePublicKeyB64)) {
+        if (!this.isConnectionStillAuthorized(conn)) {
           conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
           conn.close();
           return;

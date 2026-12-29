@@ -6,6 +6,7 @@ import os from 'node:os';
 
 import {
   Endpoint,
+  isLinkAddress,
   type Address,
   type Connection,
   type CloseReason,
@@ -15,7 +16,8 @@ import {
   type SendStream,
 } from '../../vendor/agent-net-core/wasm/node.mts';
 import bundledWasmPath from '../../vendor/agent-net-core/dist/core.wasm' with { type: 'file' };
-import { deviceIdFromPublicKey, encodeB64Url, type LoadedIdentity } from '../config/store.ts';
+import { loadMeshConfig } from '../config/ca.ts';
+import { deviceIdFromPublicKey, encodeB64Url, type LoadedIdentity, type RaxStore } from '../config/store.ts';
 import { encodeFrame, FrameDecoder } from '../protocol/framing.ts';
 import {
   encodeHandshakePayload,
@@ -23,7 +25,9 @@ import {
   RAX_PROTOCOL_VERSION,
   type ControlMessage,
   type HandshakePayload,
+  type UdpCandidate,
 } from '../protocol/messages.ts';
+import { RelayClient } from '../relay/client.ts';
 
 let cachedModule: WebAssembly.Module | null = null;
 
@@ -33,6 +37,53 @@ export function loadRaxCoreModule(): WebAssembly.Module {
     cachedModule = new WebAssembly.Module(readFileSync(wasmSource));
   }
   return cachedModule;
+}
+
+export function collectLocalUdpCandidates(endpoint: Endpoint, observedIp?: string): UdpCandidate[] {
+  let bound: Address;
+  try {
+    bound = endpoint.address();
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: UdpCandidate[] = [];
+  const push = (address: string) => {
+    const clean = address.replace(/^::ffff:/, '');
+    if (isIP(clean) !== 4) return;
+    if (seen.has(clean)) return;
+    seen.add(clean);
+    out.push({ address: clean, port: bound.port });
+  };
+
+  if (bound.address === '127.0.0.1') {
+    push('127.0.0.1');
+  } else if (bound.address !== '0.0.0.0' && bound.address !== '::') {
+    push(bound.address);
+  } else {
+    const ifaces = os.networkInterfaces();
+    for (const list of Object.values(ifaces)) {
+      for (const info of list ?? []) {
+        if (info.family === 'IPv4' && !info.internal) {
+          push(info.address);
+        }
+      }
+    }
+    if (out.length === 0) push('127.0.0.1');
+  }
+
+  if (observedIp) push(observedIp);
+  return out.slice(0, 6);
+}
+
+export function defaultAuthHandshakePayload(store: RaxStore | undefined, identity: LoadedIdentity): HandshakePayload {
+  if (store) {
+    const mesh = loadMeshConfig(store);
+    if (mesh.certificate && mesh.certificate.pk === identity.x25519PublicKeyB64 && mesh.certificate.exp > Date.now()) {
+      return { k: 'cert', c: mesh.certificate };
+    }
+  }
+  return { k: 'auth', n: identity.name };
 }
 
 export async function resolveUdpAddress(host: string, port: number): Promise<Address> {
@@ -148,6 +199,20 @@ export class RaxConnection extends EventEmitter {
     };
   }
 
+  peerAddress(): PeerAddress | null {
+    return this.raw.peerAddress();
+  }
+
+  transportKind(): 'direct' | 'relay' | 'unknown' {
+    const peer = this.raw.peerAddress();
+    if (!peer) return 'unknown';
+    return isLinkAddress(peer) ? 'relay' : 'direct';
+  }
+
+  probe(address: PeerAddress): boolean {
+    return this.raw.probe(address);
+  }
+
   close(): void {
     this.raw.close();
   }
@@ -160,8 +225,11 @@ export class RaxConnection extends EventEmitter {
 export interface ConnectHostOptions {
   identity: LoadedIdentity;
   hostPublicKey: Uint8Array;
-  hostAddress: string;
-  hostPort: number;
+  hostAddress?: string;
+  hostPort?: number;
+  relayUrl?: string;
+  preferRelay?: boolean;
+  udp?: boolean;
   handshakePayload: HandshakePayload;
   timeoutMs?: number;
 }
@@ -169,57 +237,117 @@ export interface ConnectHostOptions {
 export interface ConnectedSession {
   endpoint: Endpoint;
   connection: RaxConnection;
+  relayClient: RelayClient | null;
   helloAck: Extract<ControlMessage, { type: 'hello_ack' }>;
   close(): Promise<void>;
 }
 
+async function waitEstablished(rawConn: Connection, label: string, timeoutMs: number): Promise<void> {
+  if (rawConn.established) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`handshake timed out connecting to ${label}`));
+    }, timeoutMs);
+
+    const onEstablished = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = (reason: CloseReason) => {
+      cleanup();
+      reject(new Error(`handshake rejected or failed (${reason})`));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      rawConn.off('established', onEstablished);
+      rawConn.off('close', onClose);
+    };
+
+    rawConn.once('established', onEstablished);
+    rawConn.once('close', onClose);
+  });
+}
+
 export async function connectToHost(options: ConnectHostOptions): Promise<ConnectedSession> {
   const timeoutMs = options.timeoutMs ?? 8_000;
-  const resolved = await resolveUdpAddress(options.hostAddress, options.hostPort);
+  const hasDirect = Boolean(options.hostAddress && options.hostPort !== undefined && options.hostPort > 0);
+  const useUdp = options.udp !== false;
+  if (!hasDirect && !options.relayUrl) {
+    throw new Error('connectToHost requires either hostAddress/hostPort or relayUrl');
+  }
+
+  const resolvedDirect =
+    hasDirect && useUdp ? await resolveUdpAddress(options.hostAddress!, options.hostPort!) : null;
+  const bindAddress = resolvedDirect?.address.includes(':') ? '::' : '0.0.0.0';
+
   const endpoint = await Endpoint.create({
     identity: options.identity.x25519PrivateKey,
     prologue: RAX_PROTOCOL_PROLOGUE,
-    bind: { address: resolved.address.includes(':') ? '::' : '0.0.0.0', port: 0 },
+    ...(useUdp ? { bind: { address: bindAddress, port: 0 } } : { udp: false }),
     module: loadRaxCoreModule(),
   });
 
   const payloadBytes = encodeHandshakePayload(options.handshakePayload);
-  const rawConn = endpoint.connect(options.hostPublicKey, resolved, payloadBytes);
+  let relayClient: RelayClient | null = null;
+  let rawConn: Connection | null = null;
+
+  const connectViaDirect = async (): Promise<Connection> => {
+    if (!resolvedDirect) throw new Error('direct UDP address unavailable');
+    const conn = endpoint.connect(options.hostPublicKey, resolvedDirect, payloadBytes);
+    try {
+      await waitEstablished(conn, `${options.hostAddress}:${options.hostPort}`, timeoutMs);
+      return conn;
+    } catch (err) {
+      conn.close();
+      throw err;
+    }
+  };
+
+  const connectViaRelay = async (): Promise<{ conn: Connection; client: RelayClient }> => {
+    if (!options.relayUrl) throw new Error('relayUrl not configured');
+    const client = new RelayClient({
+      relayUrl: options.relayUrl,
+      identity: options.identity,
+      endpoint,
+      linkCost: 1,
+      timeoutMs,
+    });
+    await client.connect();
+    const link = client.getOrCreateLink(options.hostPublicKey);
+    const conn = endpoint.connect(options.hostPublicKey, link.address, payloadBytes);
+    try {
+      await waitEstablished(conn, `relay:${options.relayUrl}`, timeoutMs);
+      return { conn, client };
+    } catch (err) {
+      conn.close();
+      client.close();
+      throw err;
+    }
+  };
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      if (rawConn.established) {
-        resolve();
-        return;
+    if (resolvedDirect && !options.preferRelay) {
+      try {
+        rawConn = await connectViaDirect();
+      } catch (directErr) {
+        if (!options.relayUrl) throw directErr;
+        const viaRelay = await connectViaRelay();
+        rawConn = viaRelay.conn;
+        relayClient = viaRelay.client;
       }
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error(`handshake timed out connecting to ${options.hostAddress}:${options.hostPort}`));
-      }, timeoutMs);
-
-      const onEstablished = () => {
-        cleanup();
-        resolve();
-      };
-      const onClose = (reason: CloseReason) => {
-        cleanup();
-        reject(new Error(`handshake rejected or failed (${reason})`));
-      };
-      const cleanup = () => {
-        clearTimeout(timer);
-        rawConn.off('established', onEstablished);
-        rawConn.off('close', onClose);
-      };
-
-      rawConn.once('established', onEstablished);
-      rawConn.once('close', onClose);
-    });
+    } else {
+      const viaRelay = await connectViaRelay();
+      rawConn = viaRelay.conn;
+      relayClient = viaRelay.client;
+    }
 
     const connection = new RaxConnection(rawConn);
     const ackP = connection.waitForControl(
       (m): m is Extract<ControlMessage, { type: 'hello_ack' }> => m.type === 'hello_ack',
       timeoutMs,
     );
+    const localCandidates = useUdp ? collectLocalUdpCandidates(endpoint, relayClient?.observedIp) : [];
     connection.sendControl({
       type: 'hello',
       version: RAX_PROTOCOL_VERSION,
@@ -227,22 +355,33 @@ export async function connectToHost(options: ConnectHostOptions): Promise<Connec
       name: options.identity.name,
       platform: process.platform,
       arch: os.arch(),
+      ...(localCandidates.length > 0 ? { candidates: localCandidates } : {}),
     });
     const helloAck = await ackP;
+
+    // If connected over relay and direct UDP is enabled, probe remote candidates for P2P upgrade (cost 0 < 1)
+    if (useUdp && connection.transportKind() === 'relay' && helloAck.candidates?.length) {
+      for (const cand of helloAck.candidates) {
+        connection.probe(cand);
+      }
+    }
 
     return {
       endpoint,
       connection,
+      relayClient,
       helloAck,
       close: async () => {
         if (!connection.closed) {
           connection.close();
         }
+        relayClient?.close();
         await endpoint.close();
       },
     };
   } catch (err) {
-    rawConn.close();
+    rawConn?.close();
+    relayClient?.close();
     await endpoint.close();
     throw err;
   }
@@ -250,13 +389,13 @@ export async function connectToHost(options: ConnectHostOptions): Promise<Connec
 
 export async function createServerEndpoint(
   identity: LoadedIdentity,
-  bind: Partial<Address>,
+  bind: Partial<Address> | null,
   admit: (peer: { publicKey: Uint8Array; payload: Uint8Array; from: PeerAddress }) => boolean,
 ): Promise<Endpoint> {
   const opts: EndpointOptions = {
     identity: identity.x25519PrivateKey,
     prologue: RAX_PROTOCOL_PROLOGUE,
-    bind,
+    ...(bind ? { bind } : { udp: false }),
     module: loadRaxCoreModule(),
     accept: { admit },
   };

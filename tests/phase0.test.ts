@@ -67,7 +67,8 @@ describe('Phase 0: Identity, Framing & Pairing URI', () => {
     });
     const decoded = decodePairingUri(uri);
     expect(decoded.pk).toBe(id.x25519PublicKeyB64);
-    expect(parseHostPort(decoded.addr)).toEqual({ address: '203.0.113.10', port: 19765 });
+    expect(decoded.addr).toBeDefined();
+    expect(parseHostPort(decoded.addr!)).toEqual({ address: '203.0.113.10', port: 19765 });
     expect(decoded.name).toBe('remote-box');
   });
 });

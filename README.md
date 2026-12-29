@@ -39,6 +39,25 @@ bun run rax run pi --host remote-box --no-pty -- -p --no-session "Summarize this
 bun run build
 ```
 
+## Multi-Node Relay & Optional Mini-CA (Phase 3)
+
+```bash
+# Public host doubles as an E2EE ciphertext relay for NAT-only machines
+bun run rax host --listen 0.0.0.0:19765 --public-addr <PUBLIC_IP>:19765 --with-relay --relay-listen 0.0.0.0:19766
+
+# Or run a standalone stateless E2EE relay
+bun run rax relay --listen 0.0.0.0:19766
+
+# NAT-only host registers through the relay (automatically upgrades to P2P UDP via probe when possible)
+bun run rax host --relay ws://<PUBLIC_IP>:19766/relay --pair
+
+# Optional Mini-CA for zero per-pair setup across 5+ devices
+bun run rax ca init --name my-mesh
+bun run rax ca issue --pubkey <DEVICE_X25519_PK> --name laptop --role client --days 30
+bun run rax ca trust <ROOT_PUBLIC_KEY>
+bun run rax ca install <rax://cert/...>
+```
+
 ## Isolated Remote Deployment
 
 See `deploy/Dockerfile`, `deploy/docker-compose.yml`, and `deploy/rax-host.service` for running `rax host` as an unprivileged user isolated from the remote host's `~/.ssh` and environment.

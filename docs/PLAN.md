@@ -58,6 +58,6 @@
 - [x] Single-file binary builds (`bun build --compile` with embedded `core.wasm` and `pi-rax-bridge`)
 
 ### Phase 3: Multi-Node NAT-to-NAT Relay & Mini-CA
-- [ ] `rax relay` and `rax host --with-relay` stateless E2EE ciphertext router
-- [ ] `Endpoint.createLink` + `Connection.probe` candidate exchange for P2P hole-punching with relay fallback
-- [ ] Optional Root Key + `DeviceCertificate` mini-CA for 5+ device meshes
+- [x] `rax relay` and `rax host --with-relay` stateless E2EE ciphertext router (WebSocket binary framing + Ed25519 challenge-response registration)
+- [x] `Endpoint.createLink` + `Connection.probe` candidate exchange for P2P hole-punching with seamless E2EE relay fallback
+- [x] Optional Root Key + `DeviceCertificate` mini-CA (`rax ca init|issue|trust|install|revoke|info`) for 5+ device meshes

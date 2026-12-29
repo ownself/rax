@@ -19,7 +19,7 @@ import {
   writeReverseHttpResStream,
   type ReverseHttpReqMeta,
 } from '../protocol/streams.ts';
-import { connectToHost } from '../transport/agentNet.ts';
+import { connectToHost, defaultAuthHandshakePayload } from '../transport/agentNet.ts';
 
 export interface RunAgentOptions {
   store: RaxStore;
@@ -66,7 +66,8 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
     hostPublicKey: decodeB64Url(options.host.publicKey),
     hostAddress: options.host.address,
     hostPort: options.host.port,
-    handshakePayload: { k: 'auth', n: identity.name },
+    relayUrl: options.host.relayUrl,
+    handshakePayload: defaultAuthHandshakePayload(options.store, identity),
     timeoutMs: options.timeoutMs ?? 10_000,
   });
 

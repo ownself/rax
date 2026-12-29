@@ -1,11 +1,22 @@
 #!/usr/bin/env bun
 import os from 'node:os';
 
+import {
+  initCaRoot,
+  installDeviceCertificate,
+  issueDeviceCertificate,
+  loadCaRoot,
+  loadMeshConfig,
+  revokeMeshDevice,
+  trustCaRoot,
+  type CertRole,
+} from '../config/ca.ts';
 import { decodeB64Url, deviceIdFromPublicKey, RaxStore } from '../config/store.ts';
 import { RaxHostDaemon } from '../host/daemon.ts';
 import { decodePairingUri, encodePairingUri, formatHostPort, parseHostPort } from '../host/pairing.ts';
 import type { AgentKind, CodexMode } from '../protocol/messages.ts';
-import { connectToHost } from '../transport/agentNet.ts';
+import { RaxRelayServer } from '../relay/server.ts';
+import { connectToHost, defaultAuthHandshakePayload } from '../transport/agentNet.ts';
 import { runRemoteAgent } from './run.ts';
 
 const VERSION = '0.1.0';
@@ -63,16 +74,22 @@ Usage:
   rax host [options]                              Start remote host daemon
     --listen <addr:port>                          UDP bind address (default: 0.0.0.0:19765)
     --public-addr <host:port>                     Public address embedded in pairing URIs
+    --relay <ws://...>                            Connect to a relay for NAT-to-NAT reachability
+    --with-relay                                  Also run an embedded E2EE relay server on this host
+    --relay-listen <addr:port>                    Embedded relay bind address (default: 0.0.0.0:19766)
+    --no-udp                                      Disable UDP socket (relay-only mode)
     --name <hostName>                             Display name for this host
     --pair                                        Print a one-time pairing URI on startup
     --ttl <seconds>                               Pairing URI TTL (default: 300)
-  rax host pair [--public-addr <h:p>] [--ttl 300] Issue a one-time pairing URI for a running host
+  rax host pair [--public-addr <h:p>] [--relay <url>] [--ttl 300]
   rax host peers                                  List authorized client peers
   rax host revoke <name|deviceId>                 Revoke an authorized client peer
+  rax relay [--listen 0.0.0.0:19766]              Run standalone stateless E2EE ciphertext relay
   rax pair <rax://pair/...> [--name <alias>]      Pair with a remote host over E2EE Noise_IK
   rax hosts                                       List paired remote hosts
-  rax status [--timeout 3000]                     Probe paired hosts (online/RTT/remote agents)
+  rax status [--timeout 3000]                     Probe paired hosts (online/RTT/path/remote agents)
   rax ping <alias> [--count 4]                    Test E2EE connectivity and RTT
+  rax ca <init|issue|trust|install|revoke|info>   Manage optional Mini-CA mesh certificates
   rax run <claude|pi|codex> [options] [-- args]   Start a remote agent session on local workspace
     --host <alias>                                Remote host alias (auto-selected if only 1 host)
     --cwd <dir>                                   Local workspace directory (default: current dir)
@@ -106,17 +123,21 @@ async function cmdHost(store: RaxStore, rest: string[], flags: Record<string, st
     const publicAddr =
       stringFlag(flags, 'public-addr') ??
       state?.publicAddress ??
-      (state ? formatHostPort(state.listenAddress === '0.0.0.0' ? '127.0.0.1' : state.listenAddress, state.listenPort) : undefined);
+      (state && state.listenPort > 0
+        ? formatHostPort(state.listenAddress === '0.0.0.0' ? '127.0.0.1' : state.listenAddress, state.listenPort)
+        : undefined);
+    const relayUrl = stringFlag(flags, 'relay') ?? state?.relayUrl;
 
-    if (!publicAddr) {
-      throw new Error('cannot determine host address; pass --public-addr <host:port> or start `rax host` first');
+    if (!publicAddr && !relayUrl) {
+      throw new Error('cannot determine host address or relay; pass --public-addr <host:port> or --relay <ws://...>');
     }
-    parseHostPort(publicAddr);
+    if (publicAddr) parseHostPort(publicAddr);
     const { rawToken, record } = store.createPairingTicket(ttl);
     const uri = encodePairingUri({
       v: 1,
       pk: identity.x25519PublicKeyB64,
-      addr: publicAddr,
+      ...(publicAddr ? { addr: publicAddr } : {}),
+      ...(relayUrl ? { relay: relayUrl } : {}),
       tok: rawToken,
       exp: record.expiresAt,
       name: stringFlag(flags, 'name') ?? state?.name ?? identity.name,
@@ -161,6 +182,11 @@ async function cmdHost(store: RaxStore, rest: string[], flags: Record<string, st
   const { address: listenAddress, port: listenPort } = parseHostPort(listenRaw, 19765);
   const publicAddr = stringFlag(flags, 'public-addr');
   if (publicAddr) parseHostPort(publicAddr, listenPort);
+  const relayUrl = stringFlag(flags, 'relay');
+  const withRelay = flags['with-relay'] === true;
+  const relayListenRaw = stringFlag(flags, 'relay-listen') ?? '0.0.0.0:19766';
+  const { address: relayListenAddress, port: relayListenPort } = parseHostPort(relayListenRaw, 19766);
+  const udp = flags['no-udp'] !== true;
   const hostName = stringFlag(flags, 'name');
 
   const daemon = new RaxHostDaemon({
@@ -168,11 +194,19 @@ async function cmdHost(store: RaxStore, rest: string[], flags: Record<string, st
     listenAddress,
     listenPort,
     publicAddress: publicAddr,
+    relayUrl,
+    withRelay,
+    relayListenAddress,
+    relayListenPort,
+    udp,
     name: hostName,
   });
 
   daemon.on('peer_paired', (info: { deviceId: string; name: string }) => {
     console.log(`[rax host] paired new peer: ${info.name} (${info.deviceId})`);
+  });
+  daemon.on('peer_ca_admitted', (info: { deviceId: string; name: string }) => {
+    console.log(`[rax host] admitted via CA cert: ${info.name} (${info.deviceId})`);
   });
   daemon.on('peer_connected', (info: { deviceId: string; name: string; platform: string }) => {
     console.log(`[rax host] connected: ${info.name} (${info.deviceId}, ${info.platform})`);
@@ -188,12 +222,22 @@ async function cmdHost(store: RaxStore, rest: string[], flags: Record<string, st
   });
 
   const bound = await daemon.start();
-  console.log(`[rax host] listening on udp://${formatHostPort(bound.address, bound.port)}`);
+  if (udp) {
+    console.log(`[rax host] listening on udp://${formatHostPort(bound.address, bound.port)}`);
+  } else {
+    console.log(`[rax host] running in relay-only mode (UDP disabled)`);
+  }
+  if (relayUrl) {
+    console.log(`[rax host] registered on relay: ${relayUrl}`);
+  }
+  if (withRelay) {
+    console.log(`[rax host] embedded E2EE relay listening on ${daemon.embeddedRelayUrl()}`);
+  }
   console.log(`[rax host] deviceId=${daemon.identity.deviceId} name=${daemon.hostName}`);
 
   if (flags.pair) {
     const ttl = Number(stringFlag(flags, 'ttl') ?? '300');
-    const { uri, expiresAt } = daemon.createPairingUri(ttl, publicAddr);
+    const { uri, expiresAt } = daemon.createPairingUri(ttl, publicAddr, relayUrl);
     console.log(`\nPairing URI (expires ${new Date(expiresAt).toISOString()}, one-time):`);
     console.log(uri);
     console.log('');
@@ -221,13 +265,14 @@ async function cmdPair(store: RaxStore, rest: string[], flags: Record<string, st
 
   const identity = store.loadOrCreateIdentity();
   const hostPubKey = decodeB64Url(bundle.pk);
-  const { address, port } = parseHostPort(bundle.addr);
+  const parsedAddr = bundle.addr ? parseHostPort(bundle.addr) : null;
 
   const session = await connectToHost({
     identity,
     hostPublicKey: hostPubKey,
-    hostAddress: address,
-    hostPort: port,
+    hostAddress: parsedAddr?.address,
+    hostPort: parsedAddr?.port,
+    relayUrl: bundle.relay,
     handshakePayload: {
       k: 'pair',
       t: bundle.tok,
@@ -241,12 +286,15 @@ async function cmdPair(store: RaxStore, rest: string[], flags: Record<string, st
       alias,
       publicKey: bundle.pk,
       deviceId: session.helloAck.deviceId,
-      address,
-      port,
+      ...(parsedAddr ? { address: parsedAddr.address, port: parsedAddr.port } : {}),
+      ...(bundle.relay ? { relayUrl: bundle.relay } : {}),
       hostName: session.helloAck.name,
       pairedAt: new Date().toISOString(),
     });
-    console.log(`Paired with host "${alias}" (${session.helloAck.deviceId}) at ${formatHostPort(address, port)}.`);
+    const endpointLabel = parsedAddr ? formatHostPort(parsedAddr.address, parsedAddr.port) : bundle.relay ?? 'relay';
+    console.log(
+      `Paired with host "${alias}" (${session.helloAck.deviceId}) via ${session.connection.transportKind()} (${endpointLabel}).`,
+    );
     if (session.helloAck.availableAgents?.length) {
       console.log(`Remote agents detected: ${session.helloAck.availableAgents.join(', ')}`);
     }
@@ -262,7 +310,9 @@ async function cmdHosts(store: RaxStore): Promise<void> {
     return;
   }
   for (const h of hosts) {
-    console.log(`${h.alias}  ${formatHostPort(h.address, h.port)}  id=${h.deviceId}  paired=${h.pairedAt}`);
+    const ep = h.address && h.port ? formatHostPort(h.address, h.port) : '(relay-only)';
+    const relayTag = h.relayUrl ? `  relay=${h.relayUrl}` : '';
+    console.log(`${h.alias}  ${ep}${relayTag}  id=${h.deviceId}  paired=${h.pairedAt}`);
   }
 }
 
@@ -281,16 +331,19 @@ async function cmdPing(store: RaxStore, rest: string[], flags: Record<string, st
     hostPublicKey: decodeB64Url(host.publicKey),
     hostAddress: host.address,
     hostPort: host.port,
-    handshakePayload: { k: 'auth', n: identity.name },
+    relayUrl: host.relayUrl,
+    handshakePayload: defaultAuthHandshakePayload(store, identity),
   });
 
   try {
-    console.log(`Connected to ${host.alias} (${session.helloAck.deviceId}, ${session.helloAck.platform}/${session.helloAck.arch})`);
+    console.log(
+      `Connected to ${host.alias} (${session.helloAck.deviceId}, ${session.helloAck.platform}/${session.helloAck.arch}, path=${session.connection.transportKind()})`,
+    );
     const rtts: number[] = [];
     for (let seq = 1; seq <= count; seq++) {
       const { rttMs } = await session.connection.ping(seq);
       rtts.push(rttMs);
-      console.log(`seq=${seq} rtt=${rttMs.toFixed(2)}ms`);
+      console.log(`seq=${seq} rtt=${rttMs.toFixed(2)}ms path=${session.connection.transportKind()}`);
     }
     const avg = rtts.reduce((a, b) => a + b, 0) / rtts.length;
     console.log(`--- ${host.alias}: ${rtts.length}/${count} ok, avg=${avg.toFixed(2)}ms ---`);
@@ -304,6 +357,7 @@ export interface HostStatusEntry {
   endpoint: string;
   deviceId: string;
   online: boolean;
+  path?: 'direct' | 'relay' | 'unknown';
   rttMs?: number;
   platform?: string;
   arch?: string;
@@ -318,14 +372,15 @@ export async function probeHostsStatus(store: RaxStore, timeoutMs = 3_000): Prom
 
   return Promise.all(
     hosts.map(async (h): Promise<HostStatusEntry> => {
-      const endpoint = formatHostPort(h.address, h.port);
+      const endpoint = h.address && h.port ? formatHostPort(h.address, h.port) : (h.relayUrl ?? 'relay');
       try {
         const session = await connectToHost({
           identity,
           hostPublicKey: decodeB64Url(h.publicKey),
           hostAddress: h.address,
           hostPort: h.port,
-          handshakePayload: { k: 'auth', n: identity.name },
+          relayUrl: h.relayUrl,
+          handshakePayload: defaultAuthHandshakePayload(store, identity),
           timeoutMs,
         });
         try {
@@ -335,6 +390,7 @@ export async function probeHostsStatus(store: RaxStore, timeoutMs = 3_000): Prom
             endpoint,
             deviceId: session.helloAck.deviceId,
             online: true,
+            path: session.connection.transportKind(),
             rttMs,
             platform: session.helloAck.platform,
             arch: session.helloAck.arch,
@@ -368,11 +424,105 @@ async function cmdStatus(store: RaxStore, flags: Record<string, string | boolean
     if (r.online) {
       const agents = r.availableAgents?.length ? r.availableAgents.join(',') : 'none';
       console.log(
-        `${r.alias}  ONLINE  ${r.rttMs?.toFixed(1)}ms  ${r.endpoint}  ${r.platform}/${r.arch}  agents=[${agents}]`,
+        `${r.alias}  ONLINE  ${r.rttMs?.toFixed(1)}ms  path=${r.path ?? 'unknown'}  ${r.endpoint}  ${r.platform}/${r.arch}  agents=[${agents}]`,
       );
     } else {
       console.log(`${r.alias}  OFFLINE  ${r.endpoint}  (${r.error ?? 'unreachable'})`);
     }
+  }
+}
+
+async function cmdRelay(flags: Record<string, string | boolean>): Promise<void> {
+  const listenRaw = stringFlag(flags, 'listen') ?? '0.0.0.0:19766';
+  const { address, port } = parseHostPort(listenRaw, 19766);
+  const relay = new RaxRelayServer({ listenAddress: address, listenPort: port });
+  relay.on('peer_registered', (info: { pkHex: string; observedIp: string }) => {
+    console.log(`[rax relay] peer registered: ${info.pkHex.slice(0, 12)}... (${info.observedIp})`);
+  });
+  relay.on('peer_left', (info: { pkHex: string }) => {
+    console.log(`[rax relay] peer disconnected: ${info.pkHex.slice(0, 12)}...`);
+  });
+
+  const info = await relay.start();
+  console.log(`[rax relay] stateless E2EE relay listening on ${info.url} (health: http://${formatHostPort(info.address, info.port)}/health)`);
+
+  await new Promise<void>((resolve) => {
+    const shutdown = async () => {
+      console.log('\n[rax relay] shutting down...');
+      await relay.stop();
+      resolve();
+    };
+    process.once('SIGINT', () => void shutdown());
+    process.once('SIGTERM', () => void shutdown());
+  });
+}
+
+async function cmdCa(store: RaxStore, rest: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const sub = rest[0] ?? 'info';
+  switch (sub) {
+    case 'init': {
+      const name = stringFlag(flags, 'name') ?? 'rax-mesh';
+      const root = initCaRoot(store, name);
+      console.log(`CA Root initialized (${root.name})`);
+      console.log(`Root Public Key: ${root.rootPublicKey}`);
+      return;
+    }
+    case 'issue': {
+      const pk = stringFlag(flags, 'pubkey') ?? rest[1];
+      const name = stringFlag(flags, 'name') ?? 'device';
+      const roleRaw = stringFlag(flags, 'role') ?? 'both';
+      if (roleRaw !== 'host' && roleRaw !== 'client' && roleRaw !== 'both') {
+        throw new Error('invalid --role (must be host, client, or both)');
+      }
+      const days = Number(stringFlag(flags, 'days') ?? '30');
+      if (!pk) throw new Error('usage: rax ca issue --pubkey <X25519_PK> --name <device> [--role both] [--days 30]');
+      const { cert, uri } = issueDeviceCertificate(store, {
+        publicKeyB64: pk,
+        name,
+        role: roleRaw as CertRole,
+        days,
+      });
+      console.log(`Issued certificate for ${cert.name} (${cert.id}), role=${cert.role}, expires=${new Date(cert.exp).toISOString()}:`);
+      console.log(uri);
+      return;
+    }
+    case 'trust': {
+      const rootPk = rest[1];
+      if (!rootPk) throw new Error('usage: rax ca trust <rootPublicKey> [--name <mesh>]');
+      trustCaRoot(store, rootPk, stringFlag(flags, 'name'));
+      console.log(`Trusted CA root ${rootPk}`);
+      return;
+    }
+    case 'install': {
+      const uri = rest[1];
+      if (!uri) throw new Error('usage: rax ca install <rax://cert/...>');
+      const cert = installDeviceCertificate(store, uri);
+      console.log(`Installed DeviceCertificate for ${cert.name} (${cert.id}), role=${cert.role}, expires=${new Date(cert.exp).toISOString()}`);
+      return;
+    }
+    case 'revoke': {
+      const deviceId = rest[1];
+      if (!deviceId) throw new Error('usage: rax ca revoke <deviceId>');
+      revokeMeshDevice(store, deviceId);
+      console.log(`Revoked mesh device ${deviceId}`);
+      return;
+    }
+    case 'info': {
+      const root = loadCaRoot(store);
+      const mesh = loadMeshConfig(store);
+      console.log(`CA Root Owner : ${root ? `${root.name} (${root.rootPublicKey})` : 'none'}`);
+      console.log(`Trusted Roots : ${mesh.trustedRoots.length}`);
+      for (const r of mesh.trustedRoots) {
+        console.log(`  - ${r.rootPk}${r.name ? ` (${r.name})` : ''}`);
+      }
+      console.log(
+        `Device Cert   : ${mesh.certificate ? `${mesh.certificate.name} (${mesh.certificate.id}) exp=${new Date(mesh.certificate.exp).toISOString()}` : 'none'}`,
+      );
+      console.log(`Revoked IDs   : ${mesh.revokedDeviceIds.length ? mesh.revokedDeviceIds.join(', ') : 'none'}`);
+      return;
+    }
+    default:
+      throw new Error(`unknown ca subcommand: ${sub}`);
   }
 }
 
@@ -453,6 +603,12 @@ async function main(): Promise<void> {
       return;
     case 'host':
       await cmdHost(store, positionals.slice(1), flags);
+      return;
+    case 'relay':
+      await cmdRelay(flags);
+      return;
+    case 'ca':
+      await cmdCa(store, positionals.slice(1), flags);
       return;
     case 'pair':
       await cmdPair(store, positionals.slice(1), flags);

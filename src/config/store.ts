@@ -50,8 +50,9 @@ export interface PairedHost {
   alias: string;
   publicKey: string; // base64url 32-byte X25519 public key
   deviceId: string;
-  address: string;
-  port: number;
+  address?: string;
+  port?: number;
+  relayUrl?: string;
   hostName?: string;
   pairedAt: string;
 }
@@ -67,6 +68,7 @@ export interface HostRuntimeState {
   listenAddress: string;
   listenPort: number;
   publicAddress?: string;
+  relayUrl?: string;
   name: string;
   pid: number;
   updatedAt: string;

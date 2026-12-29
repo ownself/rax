@@ -5,7 +5,8 @@ export const PAIR_URI_PREFIX = 'rax://pair/';
 export interface PairingBundle {
   v: 1;
   pk: string; // base64url 32-byte X25519 host public key
-  addr: string; // host:port
+  addr?: string; // host:port (optional when relay-only)
+  relay?: string; // ws:// or wss:// relay URL
   tok: string; // one-time pairing token
   exp: number; // unix ms expiry
   name?: string; // host display name
@@ -70,18 +71,24 @@ export function decodePairingUri(uri: string): PairingBundle {
     throw new Error('invalid pairing URI object');
   }
   const b = parsed as Partial<PairingBundle>;
-  if (b.v !== 1 || typeof b.pk !== 'string' || typeof b.addr !== 'string' || typeof b.tok !== 'string' || typeof b.exp !== 'number') {
+  if (b.v !== 1 || typeof b.pk !== 'string' || typeof b.tok !== 'string' || typeof b.exp !== 'number') {
     throw new Error('incomplete pairing URI fields');
+  }
+  const hasAddr = typeof b.addr === 'string' && b.addr.trim().length > 0;
+  const hasRelay = typeof b.relay === 'string' && b.relay.trim().length > 0;
+  if (!hasAddr && !hasRelay) {
+    throw new Error('pairing URI must specify at least addr or relay');
   }
   const pkBytes = decodeB64Url(b.pk);
   if (pkBytes.byteLength !== 32) {
     throw new Error('invalid host public key length in pairing URI');
   }
-  parseHostPort(b.addr);
+  if (hasAddr) parseHostPort(b.addr!);
   return {
     v: 1,
     pk: b.pk,
-    addr: b.addr,
+    ...(hasAddr ? { addr: b.addr!.trim() } : {}),
+    ...(hasRelay ? { relay: b.relay!.trim() } : {}),
     tok: b.tok,
     exp: b.exp,
     ...(typeof b.name === 'string' && b.name ? { name: b.name } : {}),

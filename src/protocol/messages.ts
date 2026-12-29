@@ -1,5 +1,12 @@
+import type { DeviceCertificate } from '../config/ca.ts';
+
 export const RAX_PROTOCOL_PROLOGUE = 'rax/v1';
 export const RAX_PROTOCOL_VERSION = 1;
+
+export interface UdpCandidate {
+  address: string;
+  port: number;
+}
 
 /**
  * Stream kind tags for opened unidirectional Agent-Net streams (Phase 1+ ready).
@@ -31,6 +38,10 @@ export type HandshakePayload =
   | {
       k: 'auth';
       n: string; // client device name
+    }
+  | {
+      k: 'cert';
+      c: DeviceCertificate; // CA-signed DeviceCertificate for mesh zero-pair auth
     };
 
 export type ControlMessage =
@@ -41,6 +52,7 @@ export type ControlMessage =
       name: string;
       platform: string;
       arch: string;
+      candidates?: UdpCandidate[];
     }
   | {
       type: 'hello_ack';
@@ -51,6 +63,7 @@ export type ControlMessage =
       arch: string;
       paired?: boolean;
       availableAgents?: string[];
+      candidates?: UdpCandidate[];
     }
   | {
       type: 'ping';
@@ -143,6 +156,9 @@ export function decodeHandshakePayload(bytes: Uint8Array): HandshakePayload | nu
     }
     if (parsed.k === 'auth' && typeof parsed.n === 'string') {
       return { k: 'auth', n: parsed.n };
+    }
+    if (parsed.k === 'cert' && parsed.c && typeof parsed.c === 'object' && parsed.c.v === 1) {
+      return { k: 'cert', c: parsed.c as DeviceCertificate };
     }
     return null;
   } catch {
