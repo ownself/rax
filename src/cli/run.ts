@@ -20,6 +20,7 @@ import {
   type ReverseHttpReqMeta,
 } from '../protocol/streams.ts';
 import { connectToHost, defaultAuthHandshakePayload } from '../transport/agentNet.ts';
+import { enableRawStdoutMode } from './terminal.ts';
 
 export interface RunAgentOptions {
   store: RaxStore;
@@ -230,8 +231,94 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
 
   let restoreTerminal: (() => void) | null = null;
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  const pendingStdinChunks: Uint8Array[] = [];
+  let stdinEndedBeforeStream = false;
 
   try {
+    if (attachTerminal) {
+      const wasRaw = Boolean(process.stdin.isTTY && (process.stdin as NodeJS.ReadStream).isRaw);
+      if (tty && process.stdin.isTTY && typeof (process.stdin as NodeJS.ReadStream).setRawMode === 'function') {
+        (process.stdin as NodeJS.ReadStream).setRawMode(true);
+      }
+      if (tty && process.stdout.isTTY) {
+        process.stdout.write('');
+      }
+      const restoreStdoutMode = tty ? enableRawStdoutMode() : () => {};
+      process.stdin.resume();
+
+      const onStdinData = (chunk: Buffer) => {
+        if (session.connection.closed) return;
+        const bytes = new Uint8Array(chunk);
+        if (ptyInStream) {
+          try {
+            ptyInStream.write(bytes);
+          } catch {
+            /* ignore */
+          }
+        } else {
+          pendingStdinChunks.push(bytes);
+        }
+      };
+      const onStdinEnd = () => {
+        if (!tty) {
+          if (ptyInStream) {
+            try {
+              ptyInStream.finish();
+            } catch {
+              /* ignore */
+            }
+          } else {
+            stdinEndedBeforeStream = true;
+          }
+        }
+      };
+      const onResize = () => {
+        if (tty && !session.connection.closed) {
+          try {
+            session.connection.sendControl({
+              type: 'session_resize',
+              sessionId,
+              cols: process.stdout.columns || 120,
+              rows: process.stdout.rows || 36,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+      const onSignal = () => {
+        if (!session.connection.closed) {
+          try {
+            session.connection.sendControl({ type: 'session_close', sessionId, reason: 'signal' });
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+
+      process.stdin.on('data', onStdinData);
+      process.stdin.once('end', onStdinEnd);
+      if (tty) {
+        process.stdout.on('resize', onResize);
+      } else {
+        process.once('SIGINT', onSignal);
+        process.once('SIGTERM', onSignal);
+      }
+
+      restoreTerminal = () => {
+        process.stdin.off('data', onStdinData);
+        process.stdin.off('end', onStdinEnd);
+        process.stdout.off('resize', onResize);
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+        restoreStdoutMode();
+        if (tty && process.stdin.isTTY && typeof (process.stdin as NodeJS.ReadStream).setRawMode === 'function') {
+          (process.stdin as NodeJS.ReadStream).setRawMode(wasRaw);
+        }
+        process.stdin.pause();
+      };
+    }
+
     const readyP = session.connection.waitForControl(
       (m): m is Extract<ControlMessage, { type: 'session_ready' }> =>
         m.type === 'session_ready' && m.sessionId === sessionId,
@@ -283,74 +370,21 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
     ptyInStream.write(encodePtyStreamHeader(StreamKind.PtyIn, sessionId));
 
     if (attachTerminal) {
-      const wasRaw = Boolean(process.stdin.isTTY && (process.stdin as NodeJS.ReadStream).isRaw);
-      if (tty && process.stdin.isTTY && typeof (process.stdin as NodeJS.ReadStream).setRawMode === 'function') {
-        (process.stdin as NodeJS.ReadStream).setRawMode(true);
+      for (const buffered of pendingStdinChunks) {
+        try {
+          ptyInStream.write(buffered);
+        } catch {
+          /* ignore */
+        }
       }
-      process.stdin.resume();
-
-      const onStdinData = (chunk: Buffer) => {
-        if (!session.connection.closed && ptyInStream) {
-          try {
-            ptyInStream.write(new Uint8Array(chunk));
-          } catch {
-            /* ignore */
-          }
+      pendingStdinChunks.length = 0;
+      if (stdinEndedBeforeStream && !tty) {
+        try {
+          ptyInStream.finish();
+        } catch {
+          /* ignore */
         }
-      };
-      const onStdinEnd = () => {
-        if (!tty && ptyInStream) {
-          try {
-            ptyInStream.finish();
-          } catch {
-            /* ignore */
-          }
-        }
-      };
-      const onResize = () => {
-        if (tty && !session.connection.closed) {
-          try {
-            session.connection.sendControl({
-              type: 'session_resize',
-              sessionId,
-              cols: process.stdout.columns || 120,
-              rows: process.stdout.rows || 36,
-            });
-          } catch {
-            /* ignore */
-          }
-        }
-      };
-      const onSignal = () => {
-        if (!session.connection.closed) {
-          try {
-            session.connection.sendControl({ type: 'session_close', sessionId, reason: 'signal' });
-          } catch {
-            /* ignore */
-          }
-        }
-      };
-
-      process.stdin.on('data', onStdinData);
-      process.stdin.once('end', onStdinEnd);
-      if (tty) {
-        process.stdout.on('resize', onResize);
-      } else {
-        process.once('SIGINT', onSignal);
-        process.once('SIGTERM', onSignal);
       }
-
-      restoreTerminal = () => {
-        process.stdin.off('data', onStdinData);
-        process.stdin.off('end', onStdinEnd);
-        process.stdout.off('resize', onResize);
-        process.off('SIGINT', onSignal);
-        process.off('SIGTERM', onSignal);
-        if (tty && process.stdin.isTTY && typeof (process.stdin as NodeJS.ReadStream).setRawMode === 'function') {
-          (process.stdin as NodeJS.ReadStream).setRawMode(wasRaw);
-        }
-        process.stdin.pause();
-      };
     } else if (!tty) {
       // Non-interactive programmatic invocation: finish stdin immediately so `-p` commands don't wait for EOF
       ptyInStream.finish();

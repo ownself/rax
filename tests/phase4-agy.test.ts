@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import {
+  computeRawWin32StdoutMode,
+  enableRawStdoutMode,
+  WIN32_DISABLE_NEWLINE_AUTO_RETURN,
+  WIN32_ENABLE_PROCESSED_OUTPUT,
+  WIN32_ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+} from '../src/cli/terminal.ts';
 import { LocalExecutor } from '../src/exec/executor.ts';
 import { handleExecMcpRequest } from '../src/exec/mcpServer.ts';
 import { AGY_BLOCKED_BUILTIN_TOOLS, prepareAgyLaunch } from '../src/host/launchers/agy.ts';
@@ -159,5 +166,18 @@ describe('Antigravity (agy) Launcher & Hooks', () => {
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  test('computes Win32 raw stdout console mode with DISABLE_NEWLINE_AUTO_RETURN and safely no-ops when non-TTY', () => {
+    const mode = computeRawWin32StdoutMode(0x0003);
+    expect(mode & WIN32_ENABLE_PROCESSED_OUTPUT).toBe(WIN32_ENABLE_PROCESSED_OUTPUT);
+    expect(mode & WIN32_ENABLE_VIRTUAL_TERMINAL_PROCESSING).toBe(WIN32_ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    expect(mode & WIN32_DISABLE_NEWLINE_AUTO_RETURN).toBe(WIN32_DISABLE_NEWLINE_AUTO_RETURN);
+    // Preserves existing bits (e.g. ENABLE_WRAP_AT_EOL_OUTPUT = 0x0002)
+    expect(mode & 0x0002).toBe(0x0002);
+
+    const restore = enableRawStdoutMode();
+    expect(typeof restore).toBe('function');
+    restore();
   });
 });
