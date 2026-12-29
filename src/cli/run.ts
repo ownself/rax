@@ -3,12 +3,14 @@ import os from 'node:os';
 
 import type { RecvStream, SendStream } from '../../vendor/agent-net-core/wasm/node.mts';
 import { decodeB64Url, type PairedHost, type RaxStore } from '../config/store.ts';
+import { CodexExecServerRelay } from '../exec/codexRelay.ts';
 import { LocalExecutor } from '../exec/executor.ts';
 import { handleExecMcpRequest } from '../exec/mcpServer.ts';
 import { handlePiExecRequest } from '../exec/piRouter.ts';
 import {
   StreamKind,
   type AgentKind,
+  type CodexMode,
   type ControlMessage,
 } from '../protocol/messages.ts';
 import {
@@ -26,6 +28,9 @@ export interface RunAgentOptions {
   agentArgs: string[];
   workspaceRoot: string;
   allowOutside?: boolean;
+  codexMode?: CodexMode;
+  codexBinaryPath?: string;
+  keepaliveIntervalMs?: number;
   tty?: boolean;
   cols?: number;
   rows?: number;
@@ -67,6 +72,38 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
 
   const sessionId = randomBytes(8).toString('hex');
   const pendingHttp = new Map<number, AbortController>();
+  const localCodexPath =
+    options.codexBinaryPath ??
+    (typeof Bun !== 'undefined' && typeof Bun.which === 'function' ? Bun.which('codex') : null) ??
+    undefined;
+  const codexRelay =
+    options.agent === 'codex' && localCodexPath
+      ? new CodexExecServerRelay({
+          cwd: executor.workspaceRoot,
+          codexPath: localCodexPath,
+          callbacks: {
+            sendMessage: (connId, data) => {
+              if (!session.connection.closed) {
+                try {
+                  session.connection.sendControl({ type: 'ws_message', sessionId, connId, data });
+                } catch {
+                  /* ignore */
+                }
+              }
+            },
+            sendClose: (connId) => {
+              if (!session.connection.closed) {
+                try {
+                  session.connection.sendControl({ type: 'ws_close', sessionId, connId });
+                } catch {
+                  /* ignore */
+                }
+              }
+            },
+          },
+        })
+      : null;
+
   const attachTerminal = options.attachTerminal ?? true;
   const tty = options.tty ?? Boolean(attachTerminal && process.stdin.isTTY && process.stdout.isTTY);
   const cols = options.cols ?? (process.stdout.columns || 120);
@@ -153,6 +190,20 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
       if (msg.type === 'http_cancel' && msg.sessionId === sessionId) {
         pendingHttp.get(msg.reqId)?.abort();
         pendingHttp.delete(msg.reqId);
+      } else if (msg.type === 'ws_open' && msg.sessionId === sessionId) {
+        if (codexRelay) {
+          codexRelay.open(msg.connId, msg.path);
+        } else if (!session.connection.closed) {
+          try {
+            session.connection.sendControl({ type: 'ws_close', sessionId, connId: msg.connId });
+          } catch {
+            /* ignore */
+          }
+        }
+      } else if (msg.type === 'ws_message' && msg.sessionId === sessionId) {
+        codexRelay?.sendToProcess(msg.connId, msg.data);
+      } else if (msg.type === 'ws_close' && msg.sessionId === sessionId) {
+        codexRelay?.closeConn(msg.connId);
       } else if (msg.type === 'session_exit' && msg.sessionId === sessionId) {
         cleanup();
         resolve(msg.exitCode);
@@ -177,6 +228,7 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
   });
 
   let restoreTerminal: (() => void) | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
   try {
     const readyP = session.connection.waitForControl(
@@ -199,9 +251,26 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
       tty,
       cols,
       rows,
+      ...(options.codexMode ? { codexMode: options.codexMode } : {}),
+      ...(options.agent === 'codex' ? { localHasCodex: Boolean(localCodexPath) } : {}),
     });
 
     await readyP;
+
+    const keepaliveMs = options.keepaliveIntervalMs ?? 20_000;
+    if (keepaliveMs > 0) {
+      let seq = 1;
+      keepaliveTimer = setInterval(() => {
+        if (!session.connection.closed) {
+          try {
+            session.connection.sendControl({ type: 'ping', seq: seq++, sentAt: Date.now() });
+          } catch {
+            /* ignore */
+          }
+        }
+      }, keepaliveMs);
+      keepaliveTimer.unref?.();
+    }
 
     ptyInStream = session.connection.openStream(0);
     ptyInStream.write(encodePtyStreamHeader(StreamKind.PtyIn, sessionId));
@@ -287,7 +356,12 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
     }
     return { exitCode, toolCalls, deniedCalls };
   } finally {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
     restoreTerminal?.();
+    codexRelay?.closeAll();
     for (const [, ac] of pendingHttp) {
       ac.abort();
     }

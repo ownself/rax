@@ -4,7 +4,7 @@ import os from 'node:os';
 import { decodeB64Url, deviceIdFromPublicKey, RaxStore } from '../config/store.ts';
 import { RaxHostDaemon } from '../host/daemon.ts';
 import { decodePairingUri, encodePairingUri, formatHostPort, parseHostPort } from '../host/pairing.ts';
-import type { AgentKind } from '../protocol/messages.ts';
+import type { AgentKind, CodexMode } from '../protocol/messages.ts';
 import { connectToHost } from '../transport/agentNet.ts';
 import { runRemoteAgent } from './run.ts';
 
@@ -71,11 +71,13 @@ Usage:
   rax host revoke <name|deviceId>                 Revoke an authorized client peer
   rax pair <rax://pair/...> [--name <alias>]      Pair with a remote host over E2EE Noise_IK
   rax hosts                                       List paired remote hosts
+  rax status [--timeout 3000]                     Probe paired hosts (online/RTT/remote agents)
   rax ping <alias> [--count 4]                    Test E2EE connectivity and RTT
   rax run <claude|pi|codex> [options] [-- args]   Start a remote agent session on local workspace
     --host <alias>                                Remote host alias (auto-selected if only 1 host)
     --cwd <dir>                                   Local workspace directory (default: current dir)
     --allow-outside                               Allow reads/writes outside workspace (credentials still blocked)
+    --codex-mode <auto|mcp|exec-server>           Codex execution transport mode (default: auto)
     --no-pty                                      Run in non-PTY pipe mode (useful for -p / CI)
 
 Environment:
@@ -297,6 +299,83 @@ async function cmdPing(store: RaxStore, rest: string[], flags: Record<string, st
   }
 }
 
+export interface HostStatusEntry {
+  alias: string;
+  endpoint: string;
+  deviceId: string;
+  online: boolean;
+  rttMs?: number;
+  platform?: string;
+  arch?: string;
+  availableAgents?: string[];
+  error?: string;
+}
+
+export async function probeHostsStatus(store: RaxStore, timeoutMs = 3_000): Promise<HostStatusEntry[]> {
+  const hosts = store.listHosts();
+  if (hosts.length === 0) return [];
+  const identity = store.loadOrCreateIdentity();
+
+  return Promise.all(
+    hosts.map(async (h): Promise<HostStatusEntry> => {
+      const endpoint = formatHostPort(h.address, h.port);
+      try {
+        const session = await connectToHost({
+          identity,
+          hostPublicKey: decodeB64Url(h.publicKey),
+          hostAddress: h.address,
+          hostPort: h.port,
+          handshakePayload: { k: 'auth', n: identity.name },
+          timeoutMs,
+        });
+        try {
+          const { rttMs } = await session.connection.ping(1, timeoutMs);
+          return {
+            alias: h.alias,
+            endpoint,
+            deviceId: session.helloAck.deviceId,
+            online: true,
+            rttMs,
+            platform: session.helloAck.platform,
+            arch: session.helloAck.arch,
+            availableAgents: session.helloAck.availableAgents ?? [],
+          };
+        } finally {
+          await session.close();
+        }
+      } catch (err) {
+        return {
+          alias: h.alias,
+          endpoint,
+          deviceId: h.deviceId,
+          online: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
+  );
+}
+
+async function cmdStatus(store: RaxStore, flags: Record<string, string | boolean>): Promise<void> {
+  const timeoutMs = Number(stringFlag(flags, 'timeout') ?? '3000');
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('invalid --timeout');
+  const results = await probeHostsStatus(store, timeoutMs);
+  if (results.length === 0) {
+    console.log('No paired hosts yet. Run `rax pair <rax://pair/...>` first.');
+    return;
+  }
+  for (const r of results) {
+    if (r.online) {
+      const agents = r.availableAgents?.length ? r.availableAgents.join(',') : 'none';
+      console.log(
+        `${r.alias}  ONLINE  ${r.rttMs?.toFixed(1)}ms  ${r.endpoint}  ${r.platform}/${r.arch}  agents=[${agents}]`,
+      );
+    } else {
+      console.log(`${r.alias}  OFFLINE  ${r.endpoint}  (${r.error ?? 'unreachable'})`);
+    }
+  }
+}
+
 async function cmdRun(
   store: RaxStore,
   rest: string[],
@@ -308,6 +387,12 @@ async function cmdRun(
     throw new Error('usage: rax run <claude|pi|codex> [--host <alias>] [-- <agent-args...>]');
   }
   const agent: AgentKind = agentRaw;
+
+  const codexModeRaw = stringFlag(flags, 'codex-mode');
+  if (codexModeRaw && codexModeRaw !== 'auto' && codexModeRaw !== 'mcp' && codexModeRaw !== 'exec-server') {
+    throw new Error('invalid --codex-mode: must be auto, mcp, or exec-server');
+  }
+  const codexMode = codexModeRaw as CodexMode | undefined;
 
   const hostAlias = stringFlag(flags, 'host');
   let host = hostAlias ? store.getHost(hostAlias) : undefined;
@@ -340,6 +425,7 @@ async function cmdRun(
     agentArgs,
     workspaceRoot,
     allowOutside,
+    ...(codexMode ? { codexMode } : {}),
     ...(noPty ? { tty: false } : {}),
   });
 
@@ -373,6 +459,9 @@ async function main(): Promise<void> {
       return;
     case 'hosts':
       await cmdHosts(store);
+      return;
+    case 'status':
+      await cmdStatus(store, flags);
       return;
     case 'ping':
       await cmdPing(store, positionals.slice(1), flags);

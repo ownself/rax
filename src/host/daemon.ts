@@ -270,6 +270,8 @@ export class RaxHostDaemon extends EventEmitter {
           tty: msg.tty,
           cols: msg.cols,
           rows: msg.rows,
+          codexMode: msg.codexMode,
+          localHasCodex: msg.localHasCodex,
         });
         sessions.set(msg.sessionId, session);
         void session
@@ -299,6 +301,10 @@ export class RaxHostDaemon extends EventEmitter {
           });
       } else if (msg.type === 'session_resize') {
         sessions.get(msg.sessionId)?.resize(msg.cols, msg.rows);
+      } else if (msg.type === 'ws_message') {
+        sessions.get(msg.sessionId)?.handleClientWsMessage(msg.connId, msg.data);
+      } else if (msg.type === 'ws_close') {
+        sessions.get(msg.sessionId)?.handleClientWsClose(msg.connId);
       } else if (msg.type === 'session_close') {
         const s = sessions.get(msg.sessionId);
         if (s) {

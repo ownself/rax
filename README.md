@@ -22,18 +22,25 @@ bun run rax host --listen 0.0.0.0:19765 --public-addr <HOST_IP>:19765 --pair
 # Local machine: pair with the remote host
 bun run rax pair <rax://pair/...> --name remote-box
 
-# Verify E2EE connectivity & RTT
+# Verify E2EE connectivity, RTT, and available remote agents
+bun run rax status
 bun run rax ping remote-box
 
-# Run remote Claude Code against your local project directory (interactive PTY)
+# Run remote Claude Code, Pi, or Codex against your local project directory (interactive PTY)
 bun run rax run claude --host remote-box
-
-# Run remote Pi against your local project directory (interactive PTY)
 bun run rax run pi --host remote-box
+bun run rax run codex --host remote-box --codex-mode auto
 
 # Non-interactive one-shot prompts
 bun run rax run claude --host remote-box --no-pty -- -p "Summarize this repository" --dangerously-skip-permissions
 bun run rax run pi --host remote-box --no-pty -- -p --no-session "Summarize this repository"
+
+# Build a standalone single-file binary (embeds core.wasm & pi-rax-bridge)
+bun run build
 ```
+
+## Isolated Remote Deployment
+
+See `deploy/Dockerfile`, `deploy/docker-compose.yml`, and `deploy/rax-host.service` for running `rax host` as an unprivileged user isolated from the remote host's `~/.ssh` and environment.
 
 See [docs/PLAN.md](./docs/PLAN.md) for the full phased architecture and roadmap.

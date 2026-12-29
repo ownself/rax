@@ -14,6 +14,7 @@ import {
   type RecvStream,
   type SendStream,
 } from '../../vendor/agent-net-core/wasm/node.mts';
+import bundledWasmPath from '../../vendor/agent-net-core/dist/core.wasm' with { type: 'file' };
 import { deviceIdFromPublicKey, encodeB64Url, type LoadedIdentity } from '../config/store.ts';
 import { encodeFrame, FrameDecoder } from '../protocol/framing.ts';
 import {
@@ -24,12 +25,11 @@ import {
   type HandshakePayload,
 } from '../protocol/messages.ts';
 
-const DEFAULT_WASM_URL = new URL('../../vendor/agent-net-core/dist/core.wasm', import.meta.url);
 let cachedModule: WebAssembly.Module | null = null;
 
 export function loadRaxCoreModule(): WebAssembly.Module {
   if (!cachedModule) {
-    const wasmSource = process.env.RAX_WASM_PATH ?? process.env.AGENT_NET_WASM ?? DEFAULT_WASM_URL;
+    const wasmSource = process.env.RAX_WASM_PATH ?? process.env.AGENT_NET_WASM ?? bundledWasmPath;
     cachedModule = new WebAssembly.Module(readFileSync(wasmSource));
   }
   return cachedModule;

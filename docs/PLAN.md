@@ -51,11 +51,11 @@
 - [x] Cross-OS path normalization (Windows/macOS local <-> Linux remote) and output truncation
 
 ### Phase 2: Production Hardening, Codex & Containerization
-- [ ] Keepalive for long-running MCP tool calls, graceful disconnect & reconnect UX
-- [ ] `rax hosts` / `rax status` (latency, online status, remote available agents)
-- [ ] Codex support (both `/mcp/rax_exec` and native `codex exec-server` over `/ws/exec-server`)
-- [ ] Rootless Docker / `systemd` deployment templates for isolated remote `rax host`
-- [ ] Single-file binary builds (`bun build --compile`) for Linux / macOS / Windows
+- [x] Keepalive for long-running MCP tool calls (SSE `: waiting` keepalive + periodic NAT keepalive ping)
+- [x] `rax hosts` / `rax status` (parallel live probe: latency, online status, remote available agents)
+- [x] Codex support (dual-mode: zero-install `/mcp/rax_exec` and native `codex exec-server` over `/ws/exec-server`)
+- [x] Rootless Docker (`deploy/Dockerfile`, `deploy/docker-compose.yml`) and hardened `systemd` (`deploy/rax-host.service`) templates
+- [x] Single-file binary builds (`bun build --compile` with embedded `core.wasm` and `pi-rax-bridge`)
 
 ### Phase 3: Multi-Node NAT-to-NAT Relay & Mini-CA
 - [ ] `rax relay` and `rax host --with-relay` stateless E2EE ciphertext router

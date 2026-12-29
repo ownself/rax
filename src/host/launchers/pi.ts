@@ -2,11 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import piBridgeSource from '../../../extensions/pi-rax-bridge/index.ts' with { type: 'text' };
 import type { WorkspaceMeta } from '../../protocol/messages.ts';
 import type { RunTunnel } from '../tunnel.ts';
 import type { AgentLaunchSpec } from './claude.ts';
-
-const BRIDGE_SOURCE_URL = new URL('../../../extensions/pi-rax-bridge/index.ts', import.meta.url);
 
 function resolvePiCommand(): string[] {
   const piBin = (typeof Bun !== 'undefined' && typeof Bun.which === 'function' ? Bun.which('pi') : null) ?? 'pi';
@@ -45,7 +44,7 @@ export function preparePiLaunch(options: {
 }): AgentLaunchSpec {
   const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), `rax-pi-${options.sessionId.slice(0, 8)}-`));
   const bridgeDest = path.join(sessionDir, 'pi-rax-bridge.ts');
-  fs.writeFileSync(bridgeDest, fs.readFileSync(BRIDGE_SOURCE_URL, 'utf8'), { mode: 0o600 });
+  fs.writeFileSync(bridgeDest, piBridgeSource as unknown as string, { mode: 0o600 });
 
   const baseCmd = resolvePiCommand();
   const args: string[] = [

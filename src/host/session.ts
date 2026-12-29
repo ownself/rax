@@ -2,6 +2,7 @@ import type { SendStream } from '../../vendor/agent-net-core/wasm/node.mts';
 import {
   StreamKind,
   type AgentKind,
+  type CodexMode,
   type WorkspaceMeta,
 } from '../protocol/messages.ts';
 import {
@@ -11,6 +12,7 @@ import {
 } from '../protocol/streams.ts';
 import type { RaxConnection } from '../transport/agentNet.ts';
 import { prepareClaudeLaunch, type AgentLaunchSpec } from './launchers/claude.ts';
+import { prepareCodexLaunch } from './launchers/codex.ts';
 import { preparePiLaunch } from './launchers/pi.ts';
 import { createRunTunnel, type RunTunnel, type TunnelHttpRequest, type TunnelHttpResponse } from './tunnel.ts';
 
@@ -27,6 +29,8 @@ export interface RemoteSessionOpenParams {
   tty: boolean;
   cols: number;
   rows: number;
+  codexMode?: CodexMode;
+  localHasCodex?: boolean;
 }
 
 export class RemoteAgentSession {
@@ -46,7 +50,36 @@ export class RemoteAgentSession {
   }
 
   async start(): Promise<{ pid: number }> {
-    this.tunnel = await createRunTunnel((req, signal) => this.forwardHttpToClient(req, signal));
+    this.tunnel = await createRunTunnel({
+      http: (req, signal) => this.forwardHttpToClient(req, signal),
+      wsOpen: (connId, wsPath) => {
+        if (!this.closed && !this.conn.closed) {
+          try {
+            this.conn.sendControl({ type: 'ws_open', sessionId: this.sessionId, connId, path: wsPath });
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      wsMessage: (connId, data) => {
+        if (!this.closed && !this.conn.closed) {
+          try {
+            this.conn.sendControl({ type: 'ws_message', sessionId: this.sessionId, connId, data });
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      wsClose: (connId) => {
+        if (!this.closed && !this.conn.closed) {
+          try {
+            this.conn.sendControl({ type: 'ws_close', sessionId: this.sessionId, connId });
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+    });
 
     if (this.params.agent === 'claude') {
       this.launchSpec = prepareClaudeLaunch({
@@ -62,9 +95,18 @@ export class RemoteAgentSession {
         workspace: this.params.workspace,
         userArgs: this.params.agentArgs,
       });
+    } else if (this.params.agent === 'codex') {
+      this.launchSpec = prepareCodexLaunch({
+        sessionId: this.sessionId,
+        tunnel: this.tunnel,
+        workspace: this.params.workspace,
+        userArgs: this.params.agentArgs,
+        codexMode: this.params.codexMode,
+        localHasCodex: this.params.localHasCodex,
+      });
     } else {
       await this.close();
-      throw new Error(`agent "${this.params.agent}" launcher is not implemented yet (Claude Code and Pi are supported in Phase 1)`);
+      throw new Error(`unsupported agent: ${String(this.params.agent)}`);
     }
 
     const ptyOut = this.conn.openStream(0);
@@ -157,6 +199,18 @@ export class RemoteAgentSession {
       headers: meta.headers,
       body: body.byteLength > 0 ? body : undefined,
     });
+  }
+
+  handleClientWsMessage(connId: string, data: string): void {
+    if (!this.closed) {
+      this.tunnel?.sendWs(connId, data);
+    }
+  }
+
+  handleClientWsClose(connId: string): void {
+    if (!this.closed) {
+      this.tunnel?.closeWs(connId);
+    }
   }
 
   async close(): Promise<void> {

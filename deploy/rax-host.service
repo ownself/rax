@@ -1,0 +1,26 @@
+[Unit]
+Description=rax Remote Agent eXec Host Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rax
+Group=rax
+WorkingDirectory=/home/rax
+Environment=RAX_HOME=/home/rax/.rax
+ExecStart=/usr/local/bin/rax host --listen 0.0.0.0:19765 --public-addr YOUR_PUBLIC_IP:19765 --name remote-host
+Restart=on-failure
+RestartSec=3
+
+# Hardening: isolate from host ~/.ssh and system files
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/rax
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

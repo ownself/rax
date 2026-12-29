@@ -13,6 +13,7 @@ export const StreamKind = {
 } as const;
 
 export type AgentKind = 'claude' | 'pi' | 'codex';
+export type CodexMode = 'auto' | 'mcp' | 'exec-server';
 
 export interface WorkspaceMeta {
   root: string;
@@ -71,6 +72,8 @@ export type ControlMessage =
       tty: boolean;
       cols: number;
       rows: number;
+      codexMode?: CodexMode;
+      localHasCodex?: boolean;
     }
   | {
       type: 'session_ready';
@@ -98,6 +101,23 @@ export type ControlMessage =
       type: 'http_cancel';
       sessionId: string;
       reqId: number;
+    }
+  | {
+      type: 'ws_open';
+      sessionId: string;
+      connId: string;
+      path: string;
+    }
+  | {
+      type: 'ws_message';
+      sessionId: string;
+      connId: string;
+      data: string;
+    }
+  | {
+      type: 'ws_close';
+      sessionId: string;
+      connId: string;
     }
   | {
       type: 'kicked';
