@@ -7,7 +7,7 @@ Minimal, single-CLI, end-to-end encrypted tunnel for remote coding agents (**rem
 - **Pairing (`rax host pair` / `rax pair`)**: Passwordless Ed25519 + X25519 public-key pairing via short-lived one-time pairing tokens. No `~/.ssh` keys required.
 - **Relay (`rax relay` / `rax host --with-relay`, Phase 3)**: Stateless E2EE ciphertext relay for NAT-to-NAT machines.
 
-## Quick Start (Phase 0)
+## Quick Start (Phase 1a: Claude Code)
 
 ```bash
 bun install
@@ -24,6 +24,12 @@ bun run rax pair <rax://pair/...> --name remote-box
 
 # Verify E2EE connectivity & RTT
 bun run rax ping remote-box
+
+# Run remote Claude Code against your local project directory (interactive PTY)
+bun run rax run claude --host remote-box
+
+# Or non-interactive one-shot prompt
+bun run rax run claude --host remote-box --no-pty -- -p "Summarize this repository" --dangerously-skip-permissions
 ```
 
 See [docs/PLAN.md](./docs/PLAN.md) for the full phased architecture and roadmap.

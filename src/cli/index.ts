@@ -4,27 +4,34 @@ import os from 'node:os';
 import { decodeB64Url, deviceIdFromPublicKey, RaxStore } from '../config/store.ts';
 import { RaxHostDaemon } from '../host/daemon.ts';
 import { decodePairingUri, encodePairingUri, formatHostPort, parseHostPort } from '../host/pairing.ts';
+import type { AgentKind } from '../protocol/messages.ts';
 import { connectToHost } from '../transport/agentNet.ts';
+import { runRemoteAgent } from './run.ts';
 
 const VERSION = '0.1.0';
 
 interface ParsedArgs {
   positionals: string[];
   flags: Record<string, string | boolean>;
+  passthrough: string[];
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
+  const dashDash = argv.indexOf('--');
+  const mainArgv = dashDash >= 0 ? argv.slice(0, dashDash) : argv;
+  const passthrough = dashDash >= 0 ? argv.slice(dashDash + 1) : [];
+
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
+  for (let i = 0; i < mainArgv.length; i++) {
+    const arg = mainArgv[i]!;
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq >= 0) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
       } else {
         const key = arg.slice(2);
-        const next = argv[i + 1];
+        const next = mainArgv[i + 1];
         if (next !== undefined && !next.startsWith('-')) {
           flags[key] = next;
           i += 1;
@@ -40,7 +47,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       positionals.push(arg);
     }
   }
-  return { positionals, flags };
+  return { positionals, flags, passthrough };
 }
 
 function stringFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
@@ -65,7 +72,11 @@ Usage:
   rax pair <rax://pair/...> [--name <alias>]      Pair with a remote host over E2EE Noise_IK
   rax hosts                                       List paired remote hosts
   rax ping <alias> [--count 4]                    Test E2EE connectivity and RTT
-  rax run <claude|pi|codex> [--host <alias>]      Start remote agent session (Phase 1)
+  rax run <claude|pi|codex> [options] [-- args]   Start a remote agent session on local workspace
+    --host <alias>                                Remote host alias (auto-selected if only 1 host)
+    --cwd <dir>                                   Local workspace directory (default: current dir)
+    --allow-outside                               Allow reads/writes outside workspace (credentials still blocked)
+    --no-pty                                      Run in non-PTY pipe mode (useful for -p / CI)
 
 Environment:
   RAX_HOME                                        Config directory (default: ~/.rax)
@@ -286,8 +297,59 @@ async function cmdPing(store: RaxStore, rest: string[], flags: Record<string, st
   }
 }
 
+async function cmdRun(
+  store: RaxStore,
+  rest: string[],
+  flags: Record<string, string | boolean>,
+  passthrough: string[],
+): Promise<void> {
+  const agentRaw = rest[0];
+  if (agentRaw !== 'claude' && agentRaw !== 'pi' && agentRaw !== 'codex') {
+    throw new Error('usage: rax run <claude|pi|codex> [--host <alias>] [-- <agent-args...>]');
+  }
+  const agent: AgentKind = agentRaw;
+
+  const hostAlias = stringFlag(flags, 'host');
+  let host = hostAlias ? store.getHost(hostAlias) : undefined;
+  if (!host) {
+    if (hostAlias) {
+      throw new Error(`unknown host "${hostAlias}"; run \`rax hosts\` to list paired hosts`);
+    }
+    const allHosts = store.listHosts();
+    if (allHosts.length === 1) {
+      host = allHosts[0]!;
+    } else if (allHosts.length === 0) {
+      throw new Error('no paired hosts configured; run `rax pair <rax://pair/...>` first');
+    } else {
+      throw new Error(
+        `multiple paired hosts found (${allHosts.map((h) => h.alias).join(', ')}); specify --host <alias>`,
+      );
+    }
+  }
+
+  const workspaceRoot = stringFlag(flags, 'cwd') ?? process.cwd();
+  const allowOutside = flags['allow-outside'] === true;
+  const noPty = flags['no-pty'] === true;
+  const extraPositionals = rest.slice(1);
+  const agentArgs = [...extraPositionals, ...passthrough];
+
+  const result = await runRemoteAgent({
+    store,
+    host,
+    agent,
+    agentArgs,
+    workspaceRoot,
+    allowOutside,
+    ...(noPty ? { tty: false } : {}),
+  });
+
+  if (result.exitCode !== null && result.exitCode !== 0) {
+    process.exitCode = result.exitCode;
+  }
+}
+
 async function main(): Promise<void> {
-  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  const { positionals, flags, passthrough } = parseArgs(process.argv.slice(2));
   if (flags.version) {
     console.log(`rax ${VERSION}`);
     return;
@@ -316,9 +378,7 @@ async function main(): Promise<void> {
       await cmdPing(store, positionals.slice(1), flags);
       return;
     case 'run':
-      console.error('`rax run` is scheduled for Phase 1 (LocalExecutor + RunTunnel + Claude/Pi launchers).');
-      console.error('Phase 0 transport & pairing are ready — verify with `rax host --pair`, `rax pair`, and `rax ping`.');
-      process.exitCode = 2;
+      await cmdRun(store, positionals.slice(1), flags, passthrough);
       return;
     default:
       console.error(`Unknown command: ${cmd}\n`);

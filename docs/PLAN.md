@@ -40,13 +40,15 @@
 - [x] End-to-end automated tests: pairing, authorized reconnect, unauthorized MAC1/admit rejection, revocation, encrypted ping
 
 ### Phase 1: MVP — Claude Code & Pi Remote Execution
-- [ ] Local executor (`Read`, `Write`, `Edit`, `Ls/Stat`, `Grep/Glob` via `rg`, streaming `Bash` with process-tree kill on abort)
-- [ ] `ExecutorGate` (workspace boundary, symlink/traversal guard, sensitive path & credential command deny list)
-- [ ] Local adapters: `/mcp/rax_exec` (JSON-RPC 2.0 Streamable HTTP MCP) + `/exec/*` (Pi REST/NDJSON)
-- [ ] Remote `RunTunnel` (`127.0.0.1:0`, 32-byte Bearer token, MCP `notifications/cancelled` propagation)
-- [ ] Remote PTY session manager + `SIGWINCH` resize forwarding
-- [ ] Agent launchers: `claude` (`--mcp-config`, `--disallowedTools`, prompt addendum) and `pi` (`extensions/pi-rax-bridge`)
-- [ ] Cross-OS path normalization (Windows/macOS local <-> Linux remote) and output truncation
+- [x] Local executor (`Read`, `Write`, `Edit`, `ReadDir`, `Grep`/`Glob` via `rg`, `Bash` with process-tree kill on abort)
+- [x] `ExecutorGate` (workspace boundary, symlink/traversal guard, sensitive path & credential command deny list)
+- [x] Local adapter: `/mcp/rax_exec` (JSON-RPC 2.0 Streamable HTTP MCP)
+- [ ] Local adapter: `/exec/*` (Pi REST/NDJSON)
+- [x] Remote `RunTunnel` (`127.0.0.1:0`, 32-byte Bearer token, MCP `notifications/cancelled` propagation)
+- [x] Remote PTY session manager (`Bun.Terminal`) + `SIGWINCH` resize forwarding
+- [x] Agent launcher: `claude` (`--mcp-config`, `--strict-mcp-config`, `--disallowedTools`, prompt addendum)
+- [ ] Agent launcher: `pi` (`extensions/pi-rax-bridge`)
+- [x] Cross-OS path normalization (Windows/macOS local <-> Linux remote) and output truncation
 
 ### Phase 2: Production Hardening, Codex & Containerization
 - [ ] Keepalive for long-running MCP tool calls, graceful disconnect & reconnect UX

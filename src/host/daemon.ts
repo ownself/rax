@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 
-import type { Address, Connection, Endpoint, EndpointStats, PeerAddress } from '../../vendor/agent-net-core/wasm/node.mts';
+import type { Address, Connection, Endpoint, EndpointStats, PeerAddress, RecvStream } from '../../vendor/agent-net-core/wasm/node.mts';
 import {
   deviceIdFromPublicKey,
   encodeB64Url,
@@ -13,8 +13,10 @@ import {
   RAX_PROTOCOL_VERSION,
   type ControlMessage,
 } from '../protocol/messages.ts';
+import { attachIncomingStream } from '../protocol/streams.ts';
 import { createServerEndpoint, RaxConnection } from '../transport/agentNet.ts';
 import { encodePairingUri, formatHostPort } from './pairing.ts';
+import { RemoteAgentSession } from './session.ts';
 
 export interface HostDaemonOptions {
   store: RaxStore;
@@ -204,6 +206,24 @@ export class RaxHostDaemon extends EventEmitter {
     const conn = new RaxConnection(rawConn);
     this.activeConnections.add(conn);
     const wasPairedNow = this.freshlyPairedKeys.delete(conn.remotePublicKeyB64);
+    const sessions = new Map<string, RemoteAgentSession>();
+
+    conn.on('stream', (recvStream: RecvStream) => {
+      if (this.revokedConnections.has(conn)) return;
+      attachIncomingStream(recvStream, {
+        onPtyIn: (sessionId) => {
+          const session = sessions.get(sessionId);
+          if (!session) return null;
+          return {
+            write: (chunk) => session.writeStdin(chunk),
+            end: () => session.endStdin(),
+          };
+        },
+        onReverseHttpRes: (meta, body) => {
+          sessions.get(meta.sessionId)?.handleReverseHttpResponse(meta, body);
+        },
+      });
+    });
 
     conn.on('control', (msg: ControlMessage) => {
       if (this.revokedConnections.has(conn)) return;
@@ -236,11 +256,64 @@ export class RaxHostDaemon extends EventEmitter {
           sentAt: msg.sentAt,
           hostTime: Date.now(),
         });
+      } else if (msg.type === 'session_open') {
+        if (!this.store.isPeerAuthorized(conn.remotePublicKeyB64)) {
+          conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
+          conn.close();
+          return;
+        }
+        const session = new RemoteAgentSession(conn, {
+          sessionId: msg.sessionId,
+          agent: msg.agent,
+          agentArgs: msg.agentArgs,
+          workspace: msg.workspace,
+          tty: msg.tty,
+          cols: msg.cols,
+          rows: msg.rows,
+        });
+        sessions.set(msg.sessionId, session);
+        void session
+          .start()
+          .then(({ pid }) => {
+            if (!conn.closed) {
+              conn.sendControl({ type: 'session_ready', sessionId: msg.sessionId, pid });
+            }
+            this.emit('session_started', {
+              sessionId: msg.sessionId,
+              agent: msg.agent,
+              deviceId: conn.remoteDeviceId,
+              pid,
+            });
+          })
+          .catch(async (err: unknown) => {
+            sessions.delete(msg.sessionId);
+            await session.close();
+            if (!conn.closed) {
+              conn.sendControl({
+                type: 'error',
+                code: 'SESSION_OPEN_FAILED',
+                message: err instanceof Error ? err.message : String(err),
+                sessionId: msg.sessionId,
+              });
+            }
+          });
+      } else if (msg.type === 'session_resize') {
+        sessions.get(msg.sessionId)?.resize(msg.cols, msg.rows);
+      } else if (msg.type === 'session_close') {
+        const s = sessions.get(msg.sessionId);
+        if (s) {
+          sessions.delete(msg.sessionId);
+          void s.close();
+        }
       }
     });
 
     conn.once('close', (reason: string) => {
       this.activeConnections.delete(conn);
+      for (const s of sessions.values()) {
+        void s.close();
+      }
+      sessions.clear();
       this.emit('peer_disconnected', { deviceId: conn.remoteDeviceId, reason });
     });
   }

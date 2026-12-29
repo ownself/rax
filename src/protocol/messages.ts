@@ -12,6 +12,15 @@ export const StreamKind = {
   ReverseWs: 0x05,
 } as const;
 
+export type AgentKind = 'claude' | 'pi' | 'codex';
+
+export interface WorkspaceMeta {
+  root: string;
+  platform: string;
+  arch: string;
+  shell: string;
+}
+
 export type HandshakePayload =
   | {
       k: 'pair';
@@ -54,6 +63,43 @@ export type ControlMessage =
       hostTime: number;
     }
   | {
+      type: 'session_open';
+      sessionId: string;
+      agent: AgentKind;
+      agentArgs: string[];
+      workspace: WorkspaceMeta;
+      tty: boolean;
+      cols: number;
+      rows: number;
+    }
+  | {
+      type: 'session_ready';
+      sessionId: string;
+      pid: number;
+    }
+  | {
+      type: 'session_resize';
+      sessionId: string;
+      cols: number;
+      rows: number;
+    }
+  | {
+      type: 'session_exit';
+      sessionId: string;
+      exitCode: number | null;
+      signal?: string | null;
+    }
+  | {
+      type: 'session_close';
+      sessionId: string;
+      reason?: string;
+    }
+  | {
+      type: 'http_cancel';
+      sessionId: string;
+      reqId: number;
+    }
+  | {
       type: 'kicked';
       reason: string;
     }
@@ -61,6 +107,7 @@ export type ControlMessage =
       type: 'error';
       code: string;
       message: string;
+      sessionId?: string;
     };
 
 export function encodeHandshakePayload(payload: HandshakePayload): Uint8Array {
