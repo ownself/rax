@@ -1034,6 +1034,45 @@ impl ClientSession {
         }
         self.endpoint.close().await;
     }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        RaxConnHandle,
+        mpsc::UnboundedReceiver<ControlMessage>,
+        mpsc::UnboundedReceiver<RaxRecvStream>,
+        HelloAckInfo,
+        ClientTransportCloser,
+    ) {
+        let closer = ClientTransportCloser {
+            conn: self.conn.clone(),
+            relay_client: self.relay_client,
+            endpoint: self.endpoint,
+        };
+        (
+            self.conn,
+            self.ctrl_rx,
+            self.streams_rx,
+            self.hello_ack,
+            closer,
+        )
+    }
+}
+
+pub struct ClientTransportCloser {
+    conn: RaxConnHandle,
+    relay_client: Option<RelayClient>,
+    endpoint: RaxEndpoint,
+}
+
+impl ClientTransportCloser {
+    pub async fn close(mut self, drain_ms: u64) {
+        self.conn.close_when_drained(drain_ms).await;
+        if let Some(mut rc) = self.relay_client.take() {
+            rc.close().await;
+        }
+        self.endpoint.close().await;
+    }
 }
 
 pub struct ConnectToHostOptions {

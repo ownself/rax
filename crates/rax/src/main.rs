@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use chrono::DateTime;
@@ -7,6 +8,7 @@ use clap::{Parser, Subcommand};
 use rax::cli::mesh::{
     join_mesh, leave_mesh, probe_hosts_status, reset_all_local_state, sync_meshes, unpair_host,
 };
+use rax::cli::run::{RunAgentOptions, parse_agent_kind, parse_codex_mode, run_remote_agent};
 use rax::config::ca::{
     CertRole, CreateInviteOptions, InitMeshOptions, create_mesh_invite, init_ca_root, init_mesh,
     install_device_certificate, issue_device_certificate, list_mesh_memberships, load_ca_root,
@@ -16,6 +18,7 @@ use rax::config::store::{
     PairedHost, RaxStore, decode_b64url, device_id_from_public_key, now_iso, now_unix_ms,
 };
 use rax::host::daemon::{HostDaemonOptions, RaxHostDaemon};
+use rax::host::launchers::agy::{run_agy_pre_tool_guard_hook, run_agy_session_start_hook};
 use rax::host::pairing::{
     PairingBundle, decode_pairing_uri, encode_pairing_uri, format_host_port, parse_host_port,
 };
@@ -113,6 +116,29 @@ enum Commands {
         #[command(subcommand)]
         sub: Option<CaSubcommand>,
     },
+    /// Run a remote coding agent (claude, pi, codex, agy) against the local workspace
+    Run {
+        /// Agent name: claude, pi, codex, agy
+        agent: String,
+        /// Remote host alias (optional when only one host is paired)
+        #[arg(long)]
+        host: Option<String>,
+        /// Local workspace directory (defaults to current working directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Allow agent to access paths outside the local workspace (sensitive paths remain blocked)
+        #[arg(long)]
+        allow_outside: bool,
+        /// Disable interactive PTY (pipe stdio directly)
+        #[arg(long)]
+        no_tty: bool,
+        /// Codex execution mode: auto, mcp, exec-server
+        #[arg(long)]
+        codex_mode: Option<String>,
+        /// Extra arguments passed directly to the remote agent (after --)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        agent_args: Vec<String>,
+    },
     /// Leave all meshes, unpair all hosts, stop local daemon, and wipe ~/.rax
     Reset {
         #[arg(short = 'y', long)]
@@ -121,6 +147,12 @@ enum Commands {
         local: bool,
         #[arg(long)]
         keep_id: bool,
+    },
+    /// Internal hook dispatcher for Antigravity (agy) remote guard
+    #[command(name = "__hook", hide = true)]
+    Hook {
+        kind: String,
+        path: Option<PathBuf>,
     },
 }
 
@@ -851,6 +883,78 @@ async fn run() -> Result<()> {
                 };
                 println!("Revoked IDs   : {rev}");
             }
+        },
+        Commands::Run {
+            agent,
+            host,
+            workspace,
+            allow_outside,
+            no_tty,
+            codex_mode,
+            agent_args,
+        } => {
+            let agent_kind = parse_agent_kind(&agent)?;
+            let parsed_codex_mode = match codex_mode {
+                Some(m) => Some(parse_codex_mode(&m)?),
+                None => None,
+            };
+            let target_host = match host {
+                Some(alias) => store
+                    .get_host(&alias)?
+                    .ok_or_else(|| anyhow::anyhow!("unknown host alias \"{alias}\". Run `rax hosts` to list paired hosts."))?,
+                None => {
+                    let all = store.list_hosts()?;
+                    if all.len() == 1 {
+                        all.into_iter().next().unwrap()
+                    } else if all.is_empty() {
+                        bail!("no paired hosts found. Run `rax pair <uri>` or `rax join <uri>` first.");
+                    } else {
+                        let aliases: Vec<String> = all.into_iter().map(|h| h.alias).collect();
+                        bail!(
+                            "multiple paired hosts found ({}); specify one with `--host <alias>`.",
+                            aliases.join(", ")
+                        );
+                    }
+                }
+            };
+            let workspace_root = match workspace {
+                Some(w) => w,
+                None => std::env::current_dir()?,
+            };
+            let result = run_remote_agent(RunAgentOptions {
+                store,
+                host: target_host,
+                agent: agent_kind,
+                agent_args,
+                workspace_root,
+                allow_outside,
+                codex_mode: parsed_codex_mode,
+                codex_binary_path: None,
+                keepalive_interval_ms: 20_000,
+                tty: if no_tty { Some(false) } else { None },
+                cols: None,
+                rows: None,
+                attach_terminal: true,
+                on_stdout: None,
+                on_audit: None,
+                timeout_ms: 15_000,
+            })
+            .await?;
+            if let Some(code) = result.exit_code {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+        }
+        Commands::Hook { kind, path } => match kind.as_str() {
+            "agy-session-start" => {
+                let p = path.ok_or_else(|| anyhow::anyhow!("missing session-start payload path"))?;
+                run_agy_session_start_hook(&p)?;
+            }
+            "agy-pre-tool-guard" => {
+                run_agy_pre_tool_guard_hook()?;
+            }
+            other => bail!("unknown internal hook \"{other}\""),
         },
         Commands::Reset {
             yes,

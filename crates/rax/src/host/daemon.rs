@@ -17,9 +17,11 @@ use crate::config::store::{
     device_id_from_public_key, encode_b64url, now_iso, now_unix_ms,
 };
 use crate::host::pairing::{PairingBundle, encode_pairing_uri, format_host_port};
+use crate::host::session::{RemoteAgentSession, RemoteSessionOpenParams};
 use crate::protocol::messages::{
     ControlMessage, HandshakePayload, RAX_PROTOCOL_VERSION, decode_handshake_payload,
 };
+use crate::protocol::streams::{DecodedStream, decode_incoming_stream};
 use crate::relay::client::RelayClient;
 use crate::relay::server::RaxRelayServer;
 use crate::transport::agent_net::{
@@ -632,6 +634,45 @@ async fn handle_connection(
         st.freshly_paired.remove(&conn.remote_public_key_b64)
     };
 
+    let sessions: Arc<Mutex<HashMap<String, Arc<RemoteAgentSession>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Spawn incoming stream demuxer (PtyIn + ReverseHttpRes) for this connection
+    let sessions_streams = sessions.clone();
+    let mut streams_rx = incoming.streams_rx;
+    let stream_task = tokio::spawn(async move {
+        while let Some(recv_stream) = streams_rx.recv().await {
+            let sess_map = sessions_streams.clone();
+            tokio::spawn(async move {
+                match decode_incoming_stream(recv_stream).await {
+                    Ok(DecodedStream::PtyIn {
+                        session_id,
+                        initial,
+                        mut rx,
+                    }) => {
+                        let sess = sess_map.lock().unwrap().get(&session_id).cloned();
+                        if let Some(s) = sess {
+                            if !initial.is_empty() {
+                                s.write_stdin(&initial);
+                            }
+                            while let Some(chunk) = rx.recv().await {
+                                s.write_stdin(&chunk);
+                            }
+                            s.end_stdin();
+                        }
+                    }
+                    Ok(DecodedStream::ReverseHttpRes { meta, body }) => {
+                        let sess = sess_map.lock().unwrap().get(&meta.session_id).cloned();
+                        if let Some(s) = sess {
+                            s.handle_reverse_http_response(meta, body);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
     while let Some(msg) = incoming.ctrl_rx.recv().await {
         if shared.lock().unwrap().revoked_conn_ids.contains(&conn.conn_id) {
             break;
@@ -822,7 +863,19 @@ async fn handle_connection(
                     }
                 }
             }
-            ControlMessage::SessionOpen { session_id, .. } => {
+            ControlMessage::SessionOpen {
+                session_id,
+                agent,
+                agent_args,
+                workspace,
+                tty,
+                cols,
+                rows,
+                term,
+                colorterm,
+                codex_mode,
+                local_has_codex,
+            } => {
                 if !is_connection_authorized(&store, &shared, &conn, true) {
                     let _ = conn.send_control(&ControlMessage::Kicked {
                         reason: "peer access revoked".to_string(),
@@ -830,15 +883,80 @@ async fn handle_connection(
                     conn.close_when_drained(200).await;
                     break;
                 }
-                // M2/M3 will attach RemoteAgentSession here
-                let _ = conn.send_control(&ControlMessage::Error {
-                    code: "SESSION_NOT_IMPLEMENTED".to_string(),
-                    message: "remote agent sessions are scheduled for Rust M2/M3".to_string(),
-                    session_id: Some(session_id),
+                let params = RemoteSessionOpenParams {
+                    session_id: session_id.clone(),
+                    agent,
+                    agent_args,
+                    workspace,
+                    tty,
+                    cols,
+                    rows,
+                    term,
+                    colorterm,
+                    codex_mode,
+                    local_has_codex: local_has_codex.unwrap_or(false),
+                };
+                let sessions_on_exit = sessions.clone();
+                let on_exit = Arc::new(move |sid: &str| {
+                    sessions_on_exit.lock().unwrap().remove(sid);
                 });
+                match RemoteAgentSession::start(conn.clone(), params, Some(on_exit)).await {
+                    Ok((sess, pid)) => {
+                        sessions.lock().unwrap().insert(session_id.clone(), sess);
+                        let _ = conn.send_control(&ControlMessage::SessionReady { session_id, pid });
+                    }
+                    Err(err) => {
+                        let _ = conn.send_control(&ControlMessage::Error {
+                            code: "SESSION_OPEN_FAILED".to_string(),
+                            message: err.to_string(),
+                            session_id: Some(session_id),
+                        });
+                    }
+                }
+            }
+            ControlMessage::SessionResize {
+                session_id,
+                cols,
+                rows,
+            } => {
+                if let Some(sess) = sessions.lock().unwrap().get(&session_id).cloned() {
+                    sess.resize(cols, rows);
+                }
+            }
+            ControlMessage::SessionClose { session_id, .. } => {
+                let sess = { sessions.lock().unwrap().remove(&session_id) };
+                if let Some(sess) = sess {
+                    sess.close().await;
+                }
+            }
+            ControlMessage::WsMessage {
+                session_id,
+                conn_id,
+                data,
+            } => {
+                if let Some(sess) = sessions.lock().unwrap().get(&session_id).cloned() {
+                    sess.handle_client_ws_message(&conn_id, data);
+                }
+            }
+            ControlMessage::WsClose {
+                session_id,
+                conn_id,
+            } => {
+                if let Some(sess) = sessions.lock().unwrap().get(&session_id).cloned() {
+                    sess.handle_client_ws_close(&conn_id);
+                }
             }
             _ => {}
         }
+    }
+
+    stream_task.abort();
+    let remaining: Vec<Arc<RemoteAgentSession>> = {
+        let mut map = sessions.lock().unwrap();
+        map.drain().map(|(_, s)| s).collect()
+    };
+    for s in remaining {
+        s.close().await;
     }
 
     let mut st = shared.lock().unwrap();
