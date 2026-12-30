@@ -16,8 +16,14 @@ import {
   type SendStream,
 } from '../../vendor/agent-net-core/wasm/node.mts';
 import bundledWasmPath from '../../vendor/agent-net-core/dist/core.wasm' with { type: 'file' };
-import { loadMeshConfig } from '../config/ca.ts';
-import { deviceIdFromPublicKey, encodeB64Url, type LoadedIdentity, type RaxStore } from '../config/store.ts';
+import { selectCertificateForHost } from '../config/ca.ts';
+import {
+  deviceIdFromPublicKey,
+  encodeB64Url,
+  type LoadedIdentity,
+  type PairedHost,
+  type RaxStore,
+} from '../config/store.ts';
 import { encodeFrame, FrameDecoder } from '../protocol/framing.ts';
 import {
   encodeHandshakePayload,
@@ -77,11 +83,15 @@ export function collectLocalUdpCandidates(endpoint: Endpoint, observedIp?: strin
   return out.slice(0, 6);
 }
 
-export function defaultAuthHandshakePayload(store: RaxStore | undefined, identity: LoadedIdentity): HandshakePayload {
+export function defaultAuthHandshakePayload(
+  store: RaxStore | undefined,
+  identity: LoadedIdentity,
+  targetHost?: Pick<PairedHost, 'meshId'>,
+): HandshakePayload {
   if (store) {
-    const mesh = loadMeshConfig(store);
-    if (mesh.certificate && mesh.certificate.pk === identity.x25519PublicKeyB64 && mesh.certificate.exp > Date.now()) {
-      return { k: 'cert', c: mesh.certificate };
+    const cert = selectCertificateForHost(store, identity, targetHost);
+    if (cert) {
+      return { k: 'cert', c: cert };
     }
   }
   return { k: 'auth', n: identity.name };

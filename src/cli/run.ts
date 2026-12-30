@@ -68,7 +68,7 @@ export async function runRemoteAgent(options: RunAgentOptions): Promise<RunAgent
     hostAddress: options.host.address,
     hostPort: options.host.port,
     relayUrl: options.host.relayUrl,
-    handshakePayload: defaultAuthHandshakePayload(options.store, identity),
+    handshakePayload: defaultAuthHandshakePayload(options.store, identity, options.host),
     timeoutMs: options.timeoutMs ?? 10_000,
   });
 

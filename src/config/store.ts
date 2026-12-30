@@ -54,6 +54,8 @@ export interface PairedHost {
   port?: number;
   relayUrl?: string;
   hostName?: string;
+  meshId?: string;
+  meshName?: string;
   pairedAt: string;
 }
 
@@ -269,12 +271,48 @@ export class RaxStore {
     atomicWriteJson(this.paths.hostsFile, hosts, 0o600);
   }
 
-  removeHost(alias: string): boolean {
+  removeHost(aliasOrDeviceId: string): boolean {
     const hosts = this.listHosts();
-    const next = hosts.filter((h) => h.alias !== alias);
+    const next = hosts.filter((h) => h.alias !== aliasOrDeviceId && h.deviceId !== aliasOrDeviceId);
     if (next.length === hosts.length) return false;
     atomicWriteJson(this.paths.hostsFile, next, 0o600);
     return true;
+  }
+
+  removeHostsByMesh(meshId: string): number {
+    const hosts = this.listHosts();
+    const next = hosts.filter((h) => h.meshId !== meshId);
+    const removed = hosts.length - next.length;
+    if (removed > 0) {
+      atomicWriteJson(this.paths.hostsFile, next, 0o600);
+    }
+    return removed;
+  }
+
+  clearAllLocalState(options: { keepIdentity?: boolean } = {}): string[] {
+    const targets = [
+      this.paths.hostsFile,
+      this.paths.authorizedPeersFile,
+      this.paths.pairingTicketsFile,
+      this.paths.hostStateFile,
+      path.join(this.paths.home, 'mesh.json'),
+      path.join(this.paths.home, 'mesh_invites.json'),
+      path.join(this.paths.home, 'ca_root.json'),
+      path.join(this.paths.home, 'ca_roots.json'),
+      ...(options.keepIdentity ? [] : [this.paths.identityFile]),
+    ];
+    const removed: string[] = [];
+    for (const file of targets) {
+      try {
+        if (fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          removed.push(path.basename(file));
+        }
+      } catch {
+        /* ignore unlink errors */
+      }
+    }
+    return removed;
   }
 
   // ---- Host runtime state (helps `rax host pair` infer active public addr/port) ----

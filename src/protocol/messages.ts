@@ -1,4 +1,4 @@
-import type { DeviceCertificate } from '../config/ca.ts';
+import type { DeviceCertificate, SignedMeshDirectory } from '../config/ca.ts';
 
 export const RAX_PROTOCOL_PROLOGUE = 'rax/v1';
 export const RAX_PROTOCOL_VERSION = 1;
@@ -42,6 +42,12 @@ export type HandshakePayload =
   | {
       k: 'cert';
       c: DeviceCertificate; // CA-signed DeviceCertificate for mesh zero-pair auth
+    }
+  | {
+      k: 'mesh_join';
+      t: string; // one-time mesh invite token
+      n: string; // joining device name
+      m: string; // meshId
     };
 
 export type ControlMessage =
@@ -135,6 +141,50 @@ export type ControlMessage =
       connId: string;
     }
   | {
+      type: 'unpair';
+    }
+  | {
+      type: 'unpair_ack';
+      removed: boolean;
+    }
+  | {
+      type: 'mesh_join_req';
+      meshId: string;
+      deviceName: string;
+      hostEndpoint?: {
+        address?: string;
+        port?: number;
+        relayUrl?: string;
+        name?: string;
+      };
+    }
+  | {
+      type: 'mesh_join_ack';
+      meshId: string;
+      meshName: string;
+      certificate: DeviceCertificate;
+      directory: SignedMeshDirectory;
+    }
+  | {
+      type: 'mesh_sync_req';
+      meshId: string;
+      sinceVersion?: number;
+    }
+  | {
+      type: 'mesh_sync_ack';
+      meshId: string;
+      directory: SignedMeshDirectory;
+    }
+  | {
+      type: 'mesh_leave_req';
+      meshId: string;
+    }
+  | {
+      type: 'mesh_leave_ack';
+      meshId: string;
+      ok: boolean;
+    }
+  | {
       type: 'kicked';
       reason: string;
     }
@@ -161,6 +211,14 @@ export function decodeHandshakePayload(bytes: Uint8Array): HandshakePayload | nu
     }
     if (parsed.k === 'cert' && parsed.c && typeof parsed.c === 'object' && parsed.c.v === 1) {
       return { k: 'cert', c: parsed.c as DeviceCertificate };
+    }
+    if (
+      parsed.k === 'mesh_join' &&
+      typeof parsed.t === 'string' &&
+      typeof parsed.n === 'string' &&
+      typeof parsed.m === 'string'
+    ) {
+      return { k: 'mesh_join', t: parsed.t, n: parsed.n, m: parsed.m };
     }
     return null;
   } catch {

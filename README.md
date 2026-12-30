@@ -53,11 +53,18 @@ bun run rax relay --listen 0.0.0.0:19766
 # NAT-only host registers through the relay (automatically upgrades to P2P UDP via probe when possible)
 bun run rax host --relay ws://<PUBLIC_IP>:19766/relay --pair
 
-# Optional Mini-CA for zero per-pair setup across 5+ devices
-bun run rax ca init --name my-mesh
-bun run rax ca issue --pubkey <DEVICE_X25519_PK> --name laptop --role client --days 30
-bun run rax ca trust <ROOT_PUBLIC_KEY>
-bun run rax ca install <rax://cert/...>
+# Multi-device Mesh (online invite, multi-mesh coexistence, synced revocation)
+rax mesh init --name my-mesh                     # Coordinator host
+rax mesh invite --role client --name laptop      # Outputs one-time rax://join/...
+rax join "rax://join/..."                        # Client or host joins & syncs all Mesh hosts
+rax mesh list                                    # View joined Meshes and members
+rax mesh sync                                    # Sync latest signed Host directory & revocations
+rax mesh revoke laptop                           # Revoke a client or host across the Mesh
+rax mesh leave my-mesh                           # Gracefully leave a Mesh
+
+# Unpair a standalone host or wipe all local state
+rax unpair remote-box
+rax reset --yes                                  # Leave all meshes, unpair all hosts, stop daemon, wipe ~/.rax
 ```
 
 ## Isolated Remote Deployment

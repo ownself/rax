@@ -1,13 +1,18 @@
 #!/usr/bin/env bun
 import os from 'node:os';
+import readline from 'node:readline';
 
 import {
+  createMeshInvite,
   initCaRoot,
+  initMesh,
   installDeviceCertificate,
   issueDeviceCertificate,
+  listMeshMemberships,
   loadCaRoot,
   loadMeshConfig,
   revokeMeshDevice,
+  revokeMeshMemberOnCoordinator,
   trustCaRoot,
   type CertRole,
 } from '../config/ca.ts';
@@ -17,6 +22,7 @@ import { decodePairingUri, encodePairingUri, formatHostPort, parseHostPort } fro
 import type { AgentKind, CodexMode } from '../protocol/messages.ts';
 import { RaxRelayServer } from '../relay/server.ts';
 import { connectToHost, defaultAuthHandshakePayload } from '../transport/agentNet.ts';
+import { joinMesh, leaveMesh, resetAllLocalState, syncMeshes, unpairHost } from './mesh.ts';
 import { runRemoteAgent } from './run.ts';
 
 const VERSION = '0.1.0';
@@ -54,6 +60,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       flags.help = true;
     } else if (arg === '-v') {
       flags.version = true;
+    } else if (arg === '-y') {
+      flags.yes = true;
     } else {
       positionals.push(arg);
     }
@@ -86,10 +94,21 @@ Usage:
   rax host revoke <name|deviceId>                 Revoke an authorized client peer
   rax relay [--listen 0.0.0.0:19766]              Run standalone stateless E2EE ciphertext relay
   rax pair <rax://pair/...> [--name <alias>]      Pair with a remote host over E2EE Noise_IK
-  rax hosts                                       List paired remote hosts
-  rax status [--timeout 3000]                     Probe paired hosts (online/RTT/path/remote agents)
+  rax unpair <alias> [--local]                    Unpair a remote host (notifies host unless --local)
+  rax hosts                                       List paired and mesh-synced remote hosts
+  rax status [--timeout 3000]                     Sync meshes & probe hosts (online/RTT/path/remote agents)
   rax ping <alias> [--count 4]                    Test E2EE connectivity and RTT
-  rax ca <init|issue|trust|install|revoke|info>   Manage optional Mini-CA mesh certificates
+  rax mesh init [--name <mesh>] [--public-addr <h:p>] [--relay <url>]
+                                                  Initialize a multi-device Mesh on this coordinator host
+  rax mesh invite [--role client|host|both] [--name <dev>] [--mesh <mesh>] [--ttl 600]
+                                                  Issue a one-time invite URI (rax://join/...)
+  rax join <rax://join/...> [--name <dev>] [--public-addr <h:p>] [--relay <url>]
+                                                  Join a Mesh (fetches cert + syncs all Mesh hosts)
+  rax mesh list                                   List joined Meshes and coordinator members
+  rax mesh sync [<mesh>]                          Sync latest signed Host directory & revocation list
+  rax mesh revoke <name|deviceId> [--mesh <mesh>] Revoke a Mesh client or host (propagates on sync)
+  rax mesh leave <mesh> [--local]                 Leave a Mesh and remove its local cert & hosts
+  rax reset [--yes] [--local] [--keep-id]         Leave all meshes, unpair all hosts, stop daemon, wipe local state
   rax run <claude|pi|codex|agy> [options] [-- args]   Start a remote agent session on local workspace
     --host <alias>                                Remote host alias (auto-selected if only 1 host)
     --cwd <dir>                                   Local workspace directory (default: current dir)
@@ -306,13 +325,30 @@ async function cmdPair(store: RaxStore, rest: string[], flags: Record<string, st
 async function cmdHosts(store: RaxStore): Promise<void> {
   const hosts = store.listHosts();
   if (hosts.length === 0) {
-    console.log('No paired hosts yet. Run `rax pair <rax://pair/...>` first.');
+    console.log('No paired hosts yet. Run `rax pair <rax://pair/...>` or `rax join <rax://join/...>` first.');
     return;
   }
   for (const h of hosts) {
     const ep = h.address && h.port ? formatHostPort(h.address, h.port) : '(relay-only)';
     const relayTag = h.relayUrl ? `  relay=${h.relayUrl}` : '';
-    console.log(`${h.alias}  ${ep}${relayTag}  id=${h.deviceId}  paired=${h.pairedAt}`);
+    const meshTag = h.meshId ? `  mesh=${h.meshName ?? h.meshId}` : '';
+    console.log(`${h.alias}  ${ep}${relayTag}${meshTag}  id=${h.deviceId}  paired=${h.pairedAt}`);
+  }
+}
+
+async function cmdUnpair(store: RaxStore, rest: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const alias = rest[0];
+  if (!alias) throw new Error('usage: rax unpair <alias> [--local]');
+  const localOnly = flags.local === true;
+  const res = await unpairHost(store, alias, { localOnly });
+  if (localOnly) {
+    console.log(`Removed local host "${res.alias}" (${res.deviceId}) without contacting remote host.`);
+  } else if (res.remoteNotified) {
+    console.log(`Unpaired host "${res.alias}" (${res.deviceId}) locally and revoked access on remote host.`);
+  } else {
+    console.log(
+      `Removed local host "${res.alias}" (${res.deviceId}); remote host was unreachable (${res.remoteError ?? 'offline'}).`,
+    );
   }
 }
 
@@ -332,7 +368,7 @@ async function cmdPing(store: RaxStore, rest: string[], flags: Record<string, st
     hostAddress: host.address,
     hostPort: host.port,
     relayUrl: host.relayUrl,
-    handshakePayload: defaultAuthHandshakePayload(store, identity),
+    handshakePayload: defaultAuthHandshakePayload(store, identity, host),
   });
 
   try {
@@ -380,7 +416,7 @@ export async function probeHostsStatus(store: RaxStore, timeoutMs = 3_000): Prom
           hostAddress: h.address,
           hostPort: h.port,
           relayUrl: h.relayUrl,
-          handshakePayload: defaultAuthHandshakePayload(store, identity),
+          handshakePayload: defaultAuthHandshakePayload(store, identity, h),
           timeoutMs,
         });
         try {
@@ -415,9 +451,12 @@ export async function probeHostsStatus(store: RaxStore, timeoutMs = 3_000): Prom
 async function cmdStatus(store: RaxStore, flags: Record<string, string | boolean>): Promise<void> {
   const timeoutMs = Number(stringFlag(flags, 'timeout') ?? '3000');
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('invalid --timeout');
+  if (listMeshMemberships(store).some((m) => !m.isCoordinator)) {
+    await syncMeshes(store, undefined, Math.min(timeoutMs, 2_500)).catch(() => {});
+  }
   const results = await probeHostsStatus(store, timeoutMs);
   if (results.length === 0) {
-    console.log('No paired hosts yet. Run `rax pair <rax://pair/...>` first.');
+    console.log('No paired hosts yet. Run `rax pair <rax://pair/...>` or `rax join <rax://join/...>` first.');
     return;
   }
   for (const r of results) {
@@ -430,6 +469,173 @@ async function cmdStatus(store: RaxStore, flags: Record<string, string | boolean
       console.log(`${r.alias}  OFFLINE  ${r.endpoint}  (${r.error ?? 'unreachable'})`);
     }
   }
+}
+
+async function cmdJoin(store: RaxStore, rest: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const uri = rest[0];
+  if (!uri) throw new Error('usage: rax join <rax://join/...> [--name <dev>] [--public-addr <h:p>] [--relay <url>]');
+  const res = await joinMesh(store, uri, {
+    name: stringFlag(flags, 'name'),
+    publicAddress: stringFlag(flags, 'public-addr'),
+    relayUrl: stringFlag(flags, 'relay'),
+  });
+  console.log(
+    `Joined mesh "${res.meshName}" (${res.meshId}) as ${res.role} "${res.deviceName}" via ${res.transportPath}.`,
+  );
+  console.log(`Synced ${res.syncedHosts} remote host(s) (directory v${res.directoryVersion}).`);
+}
+
+async function cmdMesh(store: RaxStore, rest: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const sub = rest[0] ?? 'list';
+  switch (sub) {
+    case 'init': {
+      const name = stringFlag(flags, 'name') ?? 'default';
+      const publicAddr = stringFlag(flags, 'public-addr');
+      const parsed = publicAddr ? parseHostPort(publicAddr, 19765) : null;
+      const relayUrl = stringFlag(flags, 'relay');
+      const mesh = initMesh(store, {
+        name,
+        coordinatorName: stringFlag(flags, 'host-name'),
+        ...(parsed ? { address: parsed.address, port: parsed.port } : {}),
+        ...(relayUrl ? { relayUrl } : {}),
+      });
+      console.log(`Mesh "${mesh.meshName}" initialized (id=${mesh.meshId}, coordinator=${mesh.coordinator.name}).`);
+      console.log(`Run \`rax mesh invite\` to generate a one-time join URI for new clients or hosts.`);
+      return;
+    }
+    case 'invite': {
+      const roleRaw = stringFlag(flags, 'role') ?? 'client';
+      if (roleRaw !== 'client' && roleRaw !== 'host' && roleRaw !== 'both') {
+        throw new Error('invalid --role (must be client, host, or both)');
+      }
+      const ttl = Number(stringFlag(flags, 'ttl') ?? '600');
+      const days = Number(stringFlag(flags, 'days') ?? '90');
+      if (!Number.isFinite(ttl) || ttl <= 0) throw new Error('invalid --ttl');
+      if (!Number.isFinite(days) || days <= 0) throw new Error('invalid --days');
+      const { uri, expiresAt, mesh } = createMeshInvite(store, {
+        meshQuery: stringFlag(flags, 'mesh'),
+        role: roleRaw as CertRole,
+        name: stringFlag(flags, 'name'),
+        ttlSeconds: ttl,
+        certDays: days,
+        publicAddrOverride: stringFlag(flags, 'public-addr'),
+        relayUrlOverride: stringFlag(flags, 'relay'),
+      });
+      console.log(
+        `Mesh "${mesh.meshName}" invite URI (role=${roleRaw}, expires ${new Date(expiresAt).toISOString()}, one-time):`,
+      );
+      console.log(uri);
+      return;
+    }
+    case 'list': {
+      const meshes = listMeshMemberships(store);
+      if (meshes.length === 0) {
+        console.log('Not a member of any Mesh yet. Run `rax mesh init` (on host) or `rax join <rax://join/...>`.');
+        return;
+      }
+      for (const m of meshes) {
+        const dirVer = m.directory?.version ?? 0;
+        const hostCount = m.directory?.hosts.length ?? 0;
+        const revokedCount = m.directory?.revokedDeviceIds.length ?? 0;
+        const tag = m.isCoordinator ? 'coordinator' : 'member';
+        console.log(
+          `${m.meshName}  id=${m.meshId}  role=${m.role} (${tag})  hosts=${hostCount}  revoked=${revokedCount}  dir=v${dirVer}`,
+        );
+        if (m.isCoordinator && m.members?.length) {
+          for (const mem of m.members) {
+            const status = mem.revokedAt ? `REVOKED(${mem.revokedAt})` : 'active';
+            console.log(`  - ${mem.name}  id=${mem.deviceId}  role=${mem.role}  ${status}`);
+          }
+        }
+      }
+      return;
+    }
+    case 'sync': {
+      const query = rest[1] ?? stringFlag(flags, 'mesh');
+      const entries = await syncMeshes(store, query);
+      if (entries.length === 0) {
+        console.log(query ? `No mesh matched "${query}".` : 'No joined Meshes to sync.');
+        return;
+      }
+      for (const e of entries) {
+        if (e.ok) {
+          console.log(
+            `${e.meshName}  SYNCED  dir=v${e.version ?? 0}  hosts=${e.syncedHosts ?? 0}${e.removedHosts ? `  removed=${e.removedHosts}` : ''}`,
+          );
+        } else {
+          console.log(`${e.meshName}  FAILED  (${e.error ?? 'unreachable'})`);
+        }
+      }
+      return;
+    }
+    case 'revoke': {
+      const target = rest[1];
+      if (!target) throw new Error('usage: rax mesh revoke <name|deviceId> [--mesh <mesh>]');
+      const res = revokeMeshMemberOnCoordinator(store, target, stringFlag(flags, 'mesh'));
+      console.log(
+        `Revoked ${res.revokedName ? `${res.revokedName} (${res.revokedDeviceId})` : res.revokedDeviceId} from mesh "${res.mesh.meshName}" (dir=v${res.directory.version}).`,
+      );
+      console.log('Active sessions on this host will be disconnected; other hosts will enforce on next sync.');
+      return;
+    }
+    case 'leave': {
+      const target = rest[1] ?? stringFlag(flags, 'mesh');
+      if (!target) throw new Error('usage: rax mesh leave <mesh> [--local]');
+      const localOnly = flags.local === true;
+      const res = await leaveMesh(store, target, { localOnly });
+      const remoteNote = res.wasCoordinator
+        ? 'coordinator root removed locally'
+        : localOnly
+          ? 'local only'
+          : res.remoteNotified
+            ? 'coordinator notified and membership revoked'
+            : `coordinator unreachable (${res.remoteError ?? 'offline'}), cleaned locally`;
+      console.log(`Left mesh "${res.meshName}" (${res.meshId}) [${remoteNote}]; removed ${res.removedHosts} host(s).`);
+      return;
+    }
+    default:
+      throw new Error(`unknown mesh subcommand: ${sub}`);
+  }
+}
+
+async function promptConfirm(question: string): Promise<boolean> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await new Promise<string>((resolve) => rl.question(question, resolve));
+    const norm = answer.trim().toLowerCase();
+    return norm === 'y' || norm === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+async function cmdReset(store: RaxStore, flags: Record<string, string | boolean>): Promise<void> {
+  const yes = flags.yes === true;
+  const localOnly = flags.local === true;
+  const keepIdentity = flags['keep-id'] === true;
+
+  if (!yes) {
+    if (!process.stdin.isTTY) {
+      console.error('Refusing to reset without confirmation in non-interactive mode. Pass `--yes` to proceed.');
+      process.exitCode = 1;
+      return;
+    }
+    const ok = await promptConfirm(
+      `This will leave all meshes, unpair all hosts, stop any local rax host daemon, and delete local state in ${store.paths.home}${keepIdentity ? ' (keeping device identity)' : ''}. Continue? [y/N] `,
+    );
+    if (!ok) {
+      console.log('Reset cancelled.');
+      return;
+    }
+  }
+
+  const res = await resetAllLocalState(store, { localOnly, keepIdentity });
+  console.log(`Reset complete (${store.paths.home}):`);
+  console.log(`  Meshes left       : ${res.meshesLeft.length}`);
+  console.log(`  Hosts unpaired    : ${res.hostsUnpaired.length}`);
+  console.log(`  Local daemon stop : ${res.daemonStoppedPid ? `SIGTERM sent to PID ${res.daemonStoppedPid}` : 'none'}`);
+  console.log(`  Files removed     : ${res.removedFiles.length ? res.removedFiles.join(', ') : 'none'}`);
+  console.log(`  Device identity   : ${res.identityKept ? 'kept (--keep-id)' : 'cleared'}`);
 }
 
 async function cmdRelay(flags: Record<string, string | boolean>): Promise<void> {
@@ -610,11 +816,23 @@ async function main(): Promise<void> {
     case 'ca':
       await cmdCa(store, positionals.slice(1), flags);
       return;
+    case 'mesh':
+      await cmdMesh(store, positionals.slice(1), flags);
+      return;
+    case 'join':
+      await cmdJoin(store, positionals.slice(1), flags);
+      return;
     case 'pair':
       await cmdPair(store, positionals.slice(1), flags);
       return;
+    case 'unpair':
+      await cmdUnpair(store, positionals.slice(1), flags);
+      return;
     case 'hosts':
       await cmdHosts(store);
+      return;
+    case 'reset':
+      await cmdReset(store, flags);
       return;
     case 'status':
       await cmdStatus(store, flags);

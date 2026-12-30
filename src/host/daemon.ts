@@ -2,8 +2,22 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 
 import type { Address, Connection, Endpoint, EndpointStats, PeerAddress, RecvStream } from '../../vendor/agent-net-core/wasm/node.mts';
-import { loadMeshConfig, verifyDeviceCertificate } from '../config/ca.ts';
 import {
+  applyMeshDirectory,
+  consumeMeshInvite,
+  enrollMeshMember,
+  findMeshMembership,
+  isDeviceRevokedForRoot,
+  listMeshMemberships,
+  loadMeshConfig,
+  meshIdFromRootPk,
+  revokeMeshMemberOnCoordinator,
+  verifyDeviceCertificate,
+  type CertRole,
+  type MeshInviteTicket,
+} from '../config/ca.ts';
+import {
+  decodeB64Url,
   deviceIdFromPublicKey,
   encodeB64Url,
   type LoadedIdentity,
@@ -17,7 +31,13 @@ import {
 import { attachIncomingStream } from '../protocol/streams.ts';
 import { RelayClient } from '../relay/client.ts';
 import { RaxRelayServer } from '../relay/server.ts';
-import { collectLocalUdpCandidates, createServerEndpoint, RaxConnection } from '../transport/agentNet.ts';
+import {
+  collectLocalUdpCandidates,
+  connectToHost,
+  createServerEndpoint,
+  defaultAuthHandshakePayload,
+  RaxConnection,
+} from '../transport/agentNet.ts';
 import { resolveAgyBinary } from './launchers/agy.ts';
 import { encodePairingUri, formatHostPort } from './pairing.ts';
 import { RemoteAgentSession } from './session.ts';
@@ -34,6 +54,7 @@ export interface HostDaemonOptions {
   udp?: boolean;
   name?: string;
   revokeCheckIntervalMs?: number;
+  meshSyncIntervalMs?: number;
 }
 
 export function detectAvailableAgents(): string[] {
@@ -60,8 +81,10 @@ export class RaxHostDaemon extends EventEmitter {
   private readonly activeConnections = new Set<RaxConnection>();
   private readonly revokedConnections = new WeakSet<RaxConnection>();
   private readonly freshlyPairedKeys = new Set<string>();
-  private readonly caAuthorizedKeys = new Set<string>();
+  private readonly caAuthorizedPeers = new Map<string, { rootPk: string; meshId: string; role: CertRole }>();
+  private readonly pendingMeshJoins = new Map<string, { ticket: MeshInviteTicket; name: string }>();
   private revokeTimer: ReturnType<typeof setInterval> | null = null;
+  private meshSyncTimer: ReturnType<typeof setInterval> | null = null;
   private publicAddress?: string;
   private relayUrl?: string;
 
@@ -150,7 +173,57 @@ export class RaxHostDaemon extends EventEmitter {
       this.revokeTimer.unref?.();
     }
 
+    const meshSyncMs = this.options.meshSyncIntervalMs ?? 30_000;
+    if (meshSyncMs > 0) {
+      this.meshSyncTimer = setInterval(() => {
+        void this.syncJoinedMeshes();
+      }, meshSyncMs);
+      this.meshSyncTimer.unref?.();
+    }
+
     return bound;
+  }
+
+  async syncJoinedMeshes(): Promise<number> {
+    const joined = listMeshMemberships(this.store).filter((m) => !m.isCoordinator && m.certificate);
+    let updated = 0;
+    for (const m of joined) {
+      if (!m.coordinator.address && !m.coordinator.relayUrl) continue;
+      try {
+        const sess = await connectToHost({
+          identity: this.identity,
+          hostPublicKey: decodeB64Url(m.coordinator.publicKey),
+          hostAddress: m.coordinator.address,
+          hostPort: m.coordinator.port,
+          relayUrl: m.coordinator.relayUrl,
+          handshakePayload: defaultAuthHandshakePayload(this.store, this.identity, { meshId: m.meshId }),
+          timeoutMs: 4_000,
+        });
+        try {
+          const ackP = sess.connection.waitForControl(
+            (msg): msg is Extract<ControlMessage, { type: 'mesh_sync_ack' }> =>
+              msg.type === 'mesh_sync_ack' && msg.meshId === m.meshId,
+            4_000,
+          );
+          sess.connection.sendControl({
+            type: 'mesh_sync_req',
+            meshId: m.meshId,
+            sinceVersion: m.directory?.version,
+          });
+          const ack = await ackP;
+          const res = applyMeshDirectory(this.store, ack.directory, this.identity.deviceId);
+          if (res.applied) updated += 1;
+        } finally {
+          await sess.close();
+        }
+      } catch {
+        /* coordinator may be offline; keep cached directory */
+      }
+    }
+    if (updated > 0) {
+      this.enforceAuthorizedPeers();
+    }
+    return updated;
   }
 
   createPairingUri(
@@ -180,15 +253,21 @@ export class RaxHostDaemon extends EventEmitter {
   enforceAuthorizedPeers(): number {
     const authorized = new Set(this.store.listAuthorizedPeers().map((p) => p.publicKey));
     const mesh = loadMeshConfig(this.store);
-    const revokedMesh = new Set(mesh.revokedDeviceIds);
+    const trustedRootSet = new Set(mesh.trustedRoots.map((r) => r.rootPk));
     let kicked = 0;
     for (const conn of [...this.activeConnections]) {
+      if (this.pendingMeshJoins.has(conn.remotePublicKeyB64)) continue;
       const allowedByPeerList = authorized.has(conn.remotePublicKeyB64);
-      const allowedByCa = this.caAuthorizedKeys.has(conn.remotePublicKeyB64) && !revokedMesh.has(conn.remoteDeviceId);
+      const caInfo = this.caAuthorizedPeers.get(conn.remotePublicKeyB64);
+      const allowedByCa = Boolean(
+        caInfo &&
+          trustedRootSet.has(caInfo.rootPk) &&
+          !isDeviceRevokedForRoot(mesh, caInfo.rootPk, conn.remoteDeviceId),
+      );
       if (!allowedByPeerList && !allowedByCa) {
         this.activeConnections.delete(conn);
         this.revokedConnections.add(conn);
-        this.caAuthorizedKeys.delete(conn.remotePublicKeyB64);
+        this.caAuthorizedPeers.delete(conn.remotePublicKeyB64);
         try {
           conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
         } catch {
@@ -211,11 +290,16 @@ export class RaxHostDaemon extends EventEmitter {
       clearInterval(this.revokeTimer);
       this.revokeTimer = null;
     }
+    if (this.meshSyncTimer) {
+      clearInterval(this.meshSyncTimer);
+      this.meshSyncTimer = null;
+    }
     for (const conn of this.activeConnections) {
       conn.close();
     }
     this.activeConnections.clear();
-    this.caAuthorizedKeys.clear();
+    this.caAuthorizedPeers.clear();
+    this.pendingMeshJoins.clear();
     if (this.relayClient) {
       this.relayClient.close();
       this.relayClient = null;
@@ -237,27 +321,43 @@ export class RaxHostDaemon extends EventEmitter {
     const deviceId = deviceIdFromPublicKey(peer.publicKey);
     const decoded = decodeHandshakePayload(peer.payload);
 
-    // 1. Already authorized peer
+    // 1. One-time Mesh invite enrollment (check before existing auth so a re-joining device can enroll cleanly)
+    if (decoded?.k === 'mesh_join') {
+      const ticket = consumeMeshInvite(this.store, decoded.m, decoded.t);
+      if (!ticket) {
+        this.emit('auth_rejected', { deviceId, reason: 'invalid_or_expired_mesh_invite', from: peer.from });
+        return false;
+      }
+      this.pendingMeshJoins.set(pkB64, { ticket, name: decoded.n.trim() || deviceId });
+      return true;
+    }
+
+    // 2. Mini-CA / Multi-Mesh DeviceCertificate authentication
+    if (decoded?.k === 'cert') {
+      const mesh = loadMeshConfig(this.store);
+      const clientCheck = verifyDeviceCertificate(decoded.c, peer.publicKey, mesh, 'client');
+      const hostCheck = clientCheck.ok ? clientCheck : verifyDeviceCertificate(decoded.c, peer.publicKey, mesh, 'host');
+      if (hostCheck.ok) {
+        this.caAuthorizedPeers.set(pkB64, {
+          rootPk: decoded.c.rootPk,
+          meshId: meshIdFromRootPk(decoded.c.rootPk),
+          role: decoded.c.role,
+        });
+        this.emit('peer_ca_admitted', { deviceId, name: decoded.c.name, from: peer.from });
+        return true;
+      }
+      this.emit('auth_rejected', { deviceId, reason: clientCheck.reason ?? 'invalid_cert', from: peer.from });
+      return false;
+    }
+
+    // 3. Already authorized standalone peer
     const existing = this.store.isPeerAuthorized(pkB64);
     if (existing) {
       this.store.touchAuthorizedPeer(pkB64);
       return true;
     }
 
-    // 2. Mini-CA DeviceCertificate mesh authentication (zero per-pair setup for 5+ devices)
-    if (decoded?.k === 'cert') {
-      const mesh = loadMeshConfig(this.store);
-      const check = verifyDeviceCertificate(decoded.c, peer.publicKey, mesh, 'client');
-      if (check.ok) {
-        this.caAuthorizedKeys.add(pkB64);
-        this.emit('peer_ca_admitted', { deviceId, name: decoded.c.name, from: peer.from });
-        return true;
-      }
-      this.emit('auth_rejected', { deviceId, reason: check.reason ?? 'invalid_cert', from: peer.from });
-      return false;
-    }
-
-    // 3. First-time pairing via encrypted Noise_IK handshake payload
+    // 4. First-time standalone pairing via encrypted Noise_IK handshake payload
     if (decoded?.k === 'pair') {
       const ok = this.store.consumePairingTicket(decoded.t);
       if (!ok) {
@@ -281,11 +381,15 @@ export class RaxHostDaemon extends EventEmitter {
     return false;
   }
 
-  private isConnectionStillAuthorized(conn: RaxConnection): boolean {
+  private isConnectionStillAuthorized(conn: RaxConnection, requireClientRole = false): boolean {
+    if (this.pendingMeshJoins.has(conn.remotePublicKeyB64)) return !requireClientRole;
     if (this.store.isPeerAuthorized(conn.remotePublicKeyB64)) return true;
-    if (this.caAuthorizedKeys.has(conn.remotePublicKeyB64)) {
+    const caInfo = this.caAuthorizedPeers.get(conn.remotePublicKeyB64);
+    if (caInfo) {
+      if (requireClientRole && caInfo.role === 'host') return false;
       const mesh = loadMeshConfig(this.store);
-      return !mesh.revokedDeviceIds.includes(conn.remoteDeviceId);
+      const trusted = mesh.trustedRoots.some((r) => r.rootPk === caInfo.rootPk);
+      return trusted && !isDeviceRevokedForRoot(mesh, caInfo.rootPk, conn.remoteDeviceId);
     }
     return false;
   }
@@ -355,8 +459,116 @@ export class RaxHostDaemon extends EventEmitter {
           sentAt: msg.sentAt,
           hostTime: Date.now(),
         });
-      } else if (msg.type === 'session_open') {
+      } else if (msg.type === 'unpair') {
+        const removed = this.store.revokeAuthorizedPeer(conn.remotePublicKeyB64);
+        conn.sendControl({ type: 'unpair_ack', removed: removed.length > 0 });
+        void Promise.race([
+          conn.closeWhenDrained(),
+          new Promise<void>((resolve) => setTimeout(resolve, 200)),
+        ]).finally(() => {
+          if (!conn.closed) conn.close();
+        });
+      } else if (msg.type === 'mesh_join_req') {
+        const pending = this.pendingMeshJoins.get(conn.remotePublicKeyB64);
+        if (!pending || pending.ticket.meshId !== msg.meshId) {
+          conn.sendControl({
+            type: 'error',
+            code: 'MESH_JOIN_UNAUTHORIZED',
+            message: 'no valid mesh invite ticket for this connection',
+          });
+          return;
+        }
+        this.pendingMeshJoins.delete(conn.remotePublicKeyB64);
+        try {
+          const enrolled = enrollMeshMember(this.store, {
+            meshId: pending.ticket.meshId,
+            publicKeyB64: conn.remotePublicKeyB64,
+            name: msg.deviceName.trim() || pending.ticket.name || pending.name,
+            role: pending.ticket.role,
+            certDays: pending.ticket.certDays,
+            hostEndpoint: msg.hostEndpoint,
+          });
+          this.caAuthorizedPeers.set(conn.remotePublicKeyB64, {
+            rootPk: enrolled.certificate.rootPk,
+            meshId: enrolled.directory.meshId,
+            role: enrolled.certificate.role,
+          });
+          conn.sendControl({
+            type: 'mesh_join_ack',
+            meshId: enrolled.directory.meshId,
+            meshName: enrolled.meshName,
+            certificate: enrolled.certificate,
+            directory: enrolled.directory,
+          });
+          this.emit('mesh_member_joined', {
+            meshId: enrolled.directory.meshId,
+            meshName: enrolled.meshName,
+            deviceId: conn.remoteDeviceId,
+            name: enrolled.certificate.name,
+            role: enrolled.certificate.role,
+          });
+        } catch (err: unknown) {
+          conn.sendControl({
+            type: 'error',
+            code: 'MESH_JOIN_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else if (msg.type === 'mesh_sync_req') {
         if (!this.isConnectionStillAuthorized(conn)) {
+          conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
+          conn.close();
+          return;
+        }
+        const membership = findMeshMembership(this.store, msg.meshId);
+        if (!membership?.directory) {
+          conn.sendControl({
+            type: 'error',
+            code: 'MESH_NOT_FOUND',
+            message: `no directory for mesh "${msg.meshId}"`,
+          });
+          return;
+        }
+        conn.sendControl({
+          type: 'mesh_sync_ack',
+          meshId: membership.meshId,
+          directory: membership.directory,
+        });
+      } else if (msg.type === 'mesh_leave_req') {
+        if (!this.isConnectionStillAuthorized(conn)) {
+          conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
+          conn.close();
+          return;
+        }
+        const caInfo = this.caAuthorizedPeers.get(conn.remotePublicKeyB64);
+        if (caInfo && caInfo.meshId !== msg.meshId) {
+          conn.sendControl({
+            type: 'error',
+            code: 'MESH_LEAVE_FORBIDDEN',
+            message: 'certificate does not belong to requested mesh',
+          });
+          return;
+        }
+        try {
+          revokeMeshMemberOnCoordinator(this.store, conn.remoteDeviceId, msg.meshId);
+          this.caAuthorizedPeers.delete(conn.remotePublicKeyB64);
+          conn.sendControl({ type: 'mesh_leave_ack', meshId: msg.meshId, ok: true });
+          void Promise.race([
+            conn.closeWhenDrained(),
+            new Promise<void>((resolve) => setTimeout(resolve, 200)),
+          ]).finally(() => {
+            if (!conn.closed) conn.close();
+          });
+          this.enforceAuthorizedPeers();
+        } catch (err: unknown) {
+          conn.sendControl({
+            type: 'error',
+            code: 'MESH_LEAVE_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else if (msg.type === 'session_open') {
+        if (!this.isConnectionStillAuthorized(conn, true)) {
           conn.sendControl({ type: 'kicked', reason: 'peer access revoked' });
           conn.close();
           return;
@@ -417,6 +629,7 @@ export class RaxHostDaemon extends EventEmitter {
 
     conn.once('close', (reason: string) => {
       this.activeConnections.delete(conn);
+      this.pendingMeshJoins.delete(conn.remotePublicKeyB64);
       for (const s of sessions.values()) {
         void s.close();
       }
