@@ -116,11 +116,14 @@ jobs:
             artifacts/SHA256SUMS
 
       - name: Trigger ownself/app-distribution manifest sync
-        if: ${{ secrets.APP_DISTRIBUTION_TOKEN != '' }}
         env:
           DIST_TOKEN: ${{ secrets.APP_DISTRIBUTION_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          if [ -z "${DIST_TOKEN}" ]; then
+            echo "APP_DISTRIBUTION_TOKEN secret not set; skipping automatic manifest dispatch."
+            exit 0
+          fi
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${DIST_TOKEN}" \
