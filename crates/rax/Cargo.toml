@@ -24,13 +24,18 @@ hex = "0.4"
 hmac = "0.12"
 hostname = "0.4"
 if-addrs = "0.13"
+percent-encoding = "2"
 rand = "0.8"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
