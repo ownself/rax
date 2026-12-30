@@ -11,10 +11,13 @@ services:
       - ALL
     ports:
       - "19765:19765/udp"
+      # Uncomment if enabling embedded E2EE relay (`--with-relay`):
+      # - "19766:19766/tcp"
     environment:
       # Pass only the provider API keys or OAuth volumes you intend to expose:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     command:
       - "--public-addr"
       - "${RAX_PUBLIC_ADDR:?Set RAX_PUBLIC_ADDR=your.public.ip:19765}"
@@ -25,9 +28,11 @@ services:
       - claude_auth:/home/rax/.claude
       - codex_auth:/home/rax/.codex
       - pi_auth:/home/rax/.pi
+      - agy_auth:/home/rax/.gemini
 
 volumes:
   rax_state:
   claude_auth:
   codex_auth:
   pi_auth:
+  agy_auth:

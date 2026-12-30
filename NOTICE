@@ -1,7 +1,7 @@
 rax (Remote Agent eXec)
 Copyright (c) 2026 ownself
 
-This product includes software derived from Cindy (`@cindy/agent-net-core`),
+This product includes software derived from Cindy (`agent-net-core`),
 licensed under the Apache License, Version 2.0.
-Vendored artifacts located under `vendor/agent-net-core/` preserve their
+Vendored Rust sources located under `vendor/agent-net-core-rs/` preserve their
 original Apache-2.0 license terms.

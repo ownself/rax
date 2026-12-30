@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+            archive: tar.gz
+            bin: rax
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_target: linux-aarch64
+            archive: tar.gz
+            bin: rax
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_target: macos-aarch64
+            archive: tar.gz
+            bin: rax
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_target: macos-x86_64
+            archive: tar.gz
+            bin: rax
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_target: windows-x86_64
+            archive: zip
+            bin: rax.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked -p rax --target ${{ matrix.target }}
+
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then TAG="v0.2.0"; fi
+          STAGE="rax-${TAG}-${{ matrix.asset_target }}"
+          mkdir -p "release-out/${STAGE}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-out/${STAGE}/rax"
+          cp LICENSE NOTICE README.md "release-out/${STAGE}/"
+          chmod +x "release-out/${STAGE}/rax"
+          tar -C release-out -czf "release-out/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "release-out/${STAGE}"
+
+      - name: Package Windows zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith("v")) { $tag = "v0.2.0" }
+          $stage = "rax-$tag-${{ matrix.asset_target }}"
+          New-Item -ItemType Directory -Force -Path "release-out/$stage" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-out/$stage/rax.exe"
+          Copy-Item LICENSE, NOTICE, README.md "release-out/$stage/"
+          Compress-Archive -Path "release-out/$stage/*" -DestinationPath "release-out/$stage.zip" -Force
+          Remove-Item -Recurse -Force "release-out/$stage"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset_target }}
+          path: release-out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum rax-* | sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/rax-*
+            artifacts/SHA256SUMS
