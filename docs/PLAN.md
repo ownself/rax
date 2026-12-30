@@ -61,3 +61,10 @@
 - [x] `rax relay` and `rax host --with-relay` stateless E2EE ciphertext router (WebSocket binary framing + Ed25519 challenge-response registration)
 - [x] `Endpoint.createLink` + `Connection.probe` candidate exchange for P2P hole-punching with seamless E2EE relay fallback
 - [x] Optional Root Key + `DeviceCertificate` mini-CA (`rax ca init|issue|trust|install|revoke|info`) for 5+ device meshes
+
+### Phase 4 (`v0.2.0`): Antigravity (`agy`), Online Multi-Mesh & Native Rust Rewrite
+- [x] Antigravity (`agy`) launcher with per-session `.agents/plugins/rax/` and native `rax __hook` guards (zero host JS runtime)
+- [x] Windows raw-mode TUI fix (`DISABLE_NEWLINE_AUTO_RETURN` + `ENABLE_VIRTUAL_TERMINAL_INPUT`) and headless truecolor PTY env injection
+- [x] Online Multi-Mesh (`rax mesh init|invite|list|sync|revoke|leave`, `rax join`), `rax unpair`, and `rax reset`
+- [x] Full native Rust rewrite (`crates/rax` + vendored `vendor/agent-net-core-rs`, `portable-pty`, `crossterm`, `axum`, `tokio-tungstenite`) preserving 100% wire & `~/.rax/` compatibility with `v0.1.0-ts`
+- [x] Automated CI (`ci.yml`) & 5-target GitHub Releases workflow (`release.yml` with `SHA256SUMS`) and live Windows ↔ Linux public-internet E2E verification across all 4 agents (`claude`, `pi`, `codex`, `agy`)
