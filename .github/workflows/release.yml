@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux-win:
     name: Build (${{ matrix.asset_name }})
     strategy:
       fail-fast: false
@@ -27,16 +27,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset_name: rax-linux-arm64.tar.gz
-            archive: tar.gz
-            bin: rax
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: rax-macos-arm64.tar.gz
-            archive: tar.gz
-            bin: rax
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: rax-macos-x64.tar.gz
             archive: tar.gz
             bin: rax
           - os: windows-latest
@@ -89,9 +79,49 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+  build-macos:
+    name: Build (macOS arm64 + x64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (macOS arm64 + x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-dual
+
+      - name: Build and package macOS arm64 + x64
+        shell: bash
+        run: |
+          mkdir -p release-out
+          for spec in "aarch64-apple-darwin:rax-macos-arm64.tar.gz" "x86_64-apple-darwin:rax-macos-x64.tar.gz"; do
+            target="${spec%%:*}"
+            asset="${spec##*:}"
+            cargo build --release --locked -p rax --target "${target}"
+            rm -rf stage && mkdir -p stage
+            cp "target/${target}/release/rax" stage/rax
+            cp LICENSE NOTICE README.md stage/
+            chmod +x stage/rax
+            tar -C stage -czf "release-out/${asset}" rax LICENSE NOTICE README.md
+            rm -rf stage
+          done
+          ls -lh release-out/
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: release-out/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-linux-win, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

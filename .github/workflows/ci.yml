@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-14, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +32,15 @@ jobs:
       - name: Ensure ripgrep is installed (Linux)
         if: runner.os == 'Linux'
         run: which rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
+      - name: Ensure ripgrep is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep -y --no-progress
+          }
+          rg --version
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
