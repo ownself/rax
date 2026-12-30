@@ -9,37 +9,55 @@
 `rax 0.2.0` 编译为单个静态/原生可执行文件（Windows 约 5.7 MB，Linux 约 6.4 MB），**运行期零 Node.js / Bun / Python 依赖**。
 （仅在本地客户端使用 `Glob` / `Grep` 工具时建议安装 `ripgrep` (`rg`)；在宿主机上按需安装你准备调用的官方 Agent CLI：`claude`、`pi`、`codex`、`agy`。）
 
-### 方式 A：下载预编译二进制（推荐）
+### 方式 A：通过 Scoop / Homebrew 一键安装与更新（推荐）
+
+**Windows (Scoop)：**
+```powershell
+scoop bucket add ownself-app-distribution https://github.com/ownself/app-distribution
+scoop install ownself-app-distribution/rax
+# 后续更新：
+scoop update && scoop update rax
+```
+
+**macOS / Linux (Homebrew)：**
+```bash
+brew tap ownself/app-distribution https://github.com/ownself/app-distribution
+brew install ownself/app-distribution/rax
+# 后续更新：
+brew update && brew upgrade ownself/app-distribution/rax
+```
+
+### 方式 B：手动下载 GitHub Release 预编译二进制
 
 从 GitHub Releases 下载对应平台的压缩包与 `SHA256SUMS`：
 
 | 平台 | 架构 | 文件名 |
 | :--- | :--- | :--- |
-| Linux | x86_64 | `rax-v0.2.0-linux-x86_64.tar.gz` |
-| Linux | ARM64 | `rax-v0.2.0-linux-aarch64.tar.gz` |
-| macOS | Apple Silicon (ARM64) | `rax-v0.2.0-macos-aarch64.tar.gz` |
-| macOS | Intel (x86_64) | `rax-v0.2.0-macos-x86_64.tar.gz` |
-| Windows | x86_64 | `rax-v0.2.0-windows-x86_64.zip` |
+| Linux | x86_64 | `rax-linux-x64.tar.gz` |
+| Linux | ARM64 | `rax-linux-arm64.tar.gz` |
+| macOS | Apple Silicon (ARM64) | `rax-macos-arm64.tar.gz` |
+| macOS | Intel (x86_64) | `rax-macos-x64.tar.gz` |
+| Windows | x86_64 | `rax-windows-x64.zip` |
 
 **Linux / macOS：**
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf rax-v0.2.0-<platform>.tar.gz
-install -m 0755 rax-v0.2.0-<platform>/rax ~/.local/bin/rax
+mkdir -p rax-dist && tar -xzf rax-<platform>.tar.gz -C rax-dist
+install -m 0755 rax-dist/rax ~/.local/bin/rax
 rax --version   # 应输出 rax 0.2.0
 ```
 
 **Windows (PowerShell)：**
 ```powershell
-Get-FileHash .\rax-v0.2.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\rax-v0.2.0-windows-x86_64.zip -DestinationPath .\rax-dist -Force
+Get-FileHash .\rax-windows-x64.zip -Algorithm SHA256
+Expand-Archive .\rax-windows-x64.zip -DestinationPath .\rax-dist -Force
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
 Copy-Item .\rax-dist\rax.exe "$env:USERPROFILE\.local\bin\rax.exe" -Force
 # 确保 %USERPROFILE%\.local\bin 在用户 PATH 中，然后新开终端验证：
 rax --version   # 应输出 rax 0.2.0
 ```
 
-### 方式 B：从源码编译（Rust 1.85+，Edition 2024）
+### 方式 C：从源码编译（Rust 1.85+，Edition 2024）
 
 **Linux / macOS：**
 ```bash

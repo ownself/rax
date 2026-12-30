@@ -14,34 +14,34 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.asset_target }})
+    name: Build (${{ matrix.asset_name }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset_target: linux-x86_64
+            asset_name: rax-linux-x64.tar.gz
             archive: tar.gz
             bin: rax
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            asset_target: linux-aarch64
+            asset_name: rax-linux-arm64.tar.gz
             archive: tar.gz
             bin: rax
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset_target: macos-aarch64
+            asset_name: rax-macos-arm64.tar.gz
             archive: tar.gz
             bin: rax
           - os: macos-latest
             target: x86_64-apple-darwin
-            asset_target: macos-x86_64
+            asset_name: rax-macos-x64.tar.gz
             archive: tar.gz
             bin: rax
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset_target: windows-x86_64
+            asset_name: rax-windows-x64.zip
             archive: zip
             bin: rax.exe
     runs-on: ${{ matrix.os }}
@@ -65,33 +65,27 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" != v* ]]; then TAG="v0.2.0"; fi
-          STAGE="rax-${TAG}-${{ matrix.asset_target }}"
-          mkdir -p "release-out/${STAGE}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-out/${STAGE}/rax"
-          cp LICENSE NOTICE README.md "release-out/${STAGE}/"
-          chmod +x "release-out/${STAGE}/rax"
-          tar -C release-out -czf "release-out/${STAGE}.tar.gz" "${STAGE}"
-          rm -rf "release-out/${STAGE}"
+          mkdir -p release-out stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/rax
+          cp LICENSE NOTICE README.md stage/
+          chmod +x stage/rax
+          tar -C stage -czf "release-out/${{ matrix.asset_name }}" rax LICENSE NOTICE README.md
+          rm -rf stage
 
       - name: Package Windows zip
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          if (-not $tag.StartsWith("v")) { $tag = "v0.2.0" }
-          $stage = "rax-$tag-${{ matrix.asset_target }}"
-          New-Item -ItemType Directory -Force -Path "release-out/$stage" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-out/$stage/rax.exe"
-          Copy-Item LICENSE, NOTICE, README.md "release-out/$stage/"
-          Compress-Archive -Path "release-out/$stage/*" -DestinationPath "release-out/$stage.zip" -Force
-          Remove-Item -Recurse -Force "release-out/$stage"
+          New-Item -ItemType Directory -Force -Path release-out, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/rax.exe
+          Copy-Item LICENSE, NOTICE, README.md stage/
+          Compress-Archive -Path stage/* -DestinationPath "release-out/${{ matrix.asset_name }}" -Force
+          Remove-Item -Recurse -Force stage
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.asset_target }}
+          name: dist-${{ matrix.asset_name }}
           path: release-out/*
           if-no-files-found: error
 
@@ -120,3 +114,16 @@ jobs:
           files: |
             artifacts/rax-*
             artifacts/SHA256SUMS
+
+      - name: Trigger ownself/app-distribution manifest sync
+        if: ${{ secrets.APP_DISTRIBUTION_TOKEN != '' }}
+        env:
+          DIST_TOKEN: ${{ secrets.APP_DISTRIBUTION_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DIST_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/ownself/app-distribution/dispatches" \
+            -d "{\"event_type\":\"release-published\",\"client_payload\":{\"app\":\"rax\",\"tag\":\"${TAG_NAME}\"}}"

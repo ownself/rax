@@ -23,27 +23,45 @@ Written in Rust (**v0.2.0**, ~6 MB standalone binary, zero runtime dependencies)
 
 ## 1. Install Rust `rax 0.2.0`
 
-### Option A: Prebuilt Binaries (GitHub Releases)
+### Option A: Package Managers (Scoop / Homebrew — Recommended)
 
-Download the archive for your platform (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) and verify against `SHA256SUMS`:
+**Windows (Scoop):**
+```powershell
+scoop bucket add ownself-app-distribution https://github.com/ownself/app-distribution
+scoop install ownself-app-distribution/rax
+# Upgrade later:
+scoop update && scoop update rax
+```
+
+**macOS / Linux (Homebrew):**
+```bash
+brew tap ownself/app-distribution https://github.com/ownself/app-distribution
+brew install ownself/app-distribution/rax
+# Upgrade later:
+brew update && brew upgrade ownself/app-distribution/rax
+```
+
+### Option B: Prebuilt Binaries (GitHub Releases)
+
+Download the archive for your platform (`rax-linux-x64.tar.gz`, `rax-linux-arm64.tar.gz`, `rax-macos-arm64.tar.gz`, `rax-macos-x64.tar.gz`, `rax-windows-x64.zip`) and verify against `SHA256SUMS`:
 
 ```bash
 # Linux / macOS
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf rax-v0.2.0-<platform>.tar.gz
-install -m 0755 rax-v0.2.0-<platform>/rax ~/.local/bin/rax
+mkdir -p rax-dist && tar -xzf rax-<platform>.tar.gz -C rax-dist
+install -m 0755 rax-dist/rax ~/.local/bin/rax
 rax --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Expand-Archive .\rax-v0.2.0-windows-x86_64.zip -DestinationPath .\rax-dist -Force
+Expand-Archive .\rax-windows-x64.zip -DestinationPath .\rax-dist -Force
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
 Copy-Item .\rax-dist\rax.exe "$env:USERPROFILE\.local\bin\rax.exe" -Force
 rax --version
 ```
 
-### Option B: Build from Source (Rust 1.85+, Edition 2024)
+### Option C: Build from Source (Rust 1.85+, Edition 2024)
 
 ```bash
 # Linux / macOS (install Rust if needed: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
